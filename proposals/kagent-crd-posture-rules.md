@@ -211,7 +211,9 @@ statement checkable.
 
 In Kagent v1.0.x, `tls` carries only `disableVerify` (`caCertSecretRef` and
 `disableSystemCAs` from older schemas were removed). On `RemoteMCPServer`, the CRD's
-CEL validation strictly forbids setting `tls` when the URL uses the `http://` scheme.
+CEL validation forbids setting `tls` when the URL uses the `http://` scheme. That check
+compares the scheme case-sensitively, so `HTTP://` with `tls` set is admitted
+(kagent-dev/kagent#3757).
 
 **`kagent-inline-credentials` → `C-0325`**
 Credential material must be referenced from Kubernetes Secrets, not embedded inline.
@@ -240,6 +242,9 @@ evaluated case-insensitively against the following patterns:
 
 **`kagent-plaintext-upstream-endpoint` → `C-0326`**
 Fails when an upstream URL or egress origin uses the unencrypted `http://` scheme.
+The scheme is compared case-insensitively (RFC 3986 §3.1), so `HTTP://` and
+`Http://` fail as well. The rule must not rely on Kagent's own CEL check for this,
+because that check is case-sensitive (see `C-0324` above).
 Agent traffic to an MCP server carries tool arguments and results — frequently the
 most sensitive content in the system — and to a model provider it carries prompts and
 credentials.
@@ -396,7 +401,7 @@ carry each field.
 | `C-0323` model-credential-source | `ModelConfig`: `spec.apiKeySecret`, `spec.apiKeySecretKey`, `spec.tokenPassthrough`, `spec.actorJwt`. `ModelProviderConfig`: `spec.modelConfigTemplate.auth` | `tokenPassthrough` unconditionally fails. `actorJwt` passes. `spec.apiKeySecret` and `spec.apiKeySecretKey` are string fields. CEL permits omitting `apiKeySecretKey` for `SAPAICore`; rule passes if `apiKeySecret` is present. `Mistral` requires `apiKeySecret` |
 | `C-0324` tls-verification-disabled | `ModelConfig.spec.tls.disableVerify`, `RemoteMCPServer.spec.tls.disableVerify` | `tls` carries only `disableVerify`. RemoteMCPServer CEL forbids `tls` on `http://` URLs |
 | `C-0325` inline-credentials | `RemoteMCPServer.spec.headersFrom[].value`, `ModelConfig.spec.azureOpenAI.azureAdToken`, `ModelConfig.spec.defaultHeaders`, `Harness.spec.env[].value`, `SandboxTemplate.spec.env[].value` | Evaluates case-insensitive credential patterns against header and env names. See below |
-| `C-0326` plaintext-upstream-endpoint | `RemoteMCPServer.spec.url`, `ModelProviderConfig.spec.endpoint`, `ModelConfig.spec.{openAI,anthropic,gemini,mistral}.baseUrl`, `ModelConfig.spec.azureOpenAI.azureEndpoint`, `ModelConfig.spec.foundry.endpoint`, `ModelConfig.spec.sapAICore.{baseUrl,authUrl}`, `ModelConfig.spec.ollama.host`, `EgressPolicy.spec.destinations[].origin` | Fails on `http://` prefix. `foundry.endpointFrom` reads a ConfigMap and is skipped |
+| `C-0326` plaintext-upstream-endpoint | `RemoteMCPServer.spec.url`, `ModelProviderConfig.spec.endpoint`, `ModelConfig.spec.{openAI,anthropic,gemini,mistral}.baseUrl`, `ModelConfig.spec.azureOpenAI.azureEndpoint`, `ModelConfig.spec.foundry.endpoint`, `ModelConfig.spec.sapAICore.{baseUrl,authUrl}`, `ModelConfig.spec.ollama.host`, `EgressPolicy.spec.destinations[].origin` | Fails on `http://` prefix, scheme compared case-insensitively. `foundry.endpointFrom` reads a ConfigMap and is skipped |
 | `C-0327` mcp-server-unauthenticated | `RemoteMCPServer` | Fails when none of: authentication header in `headersFrom` (via literal `value` or `valueFrom`), `tokenPassthrough == true`, or `actorJwt` is present |
 | `C-0328` cross-namespace-reference-scope | `ModelConfig.spec.allowedNamespaces`, `RemoteMCPServer.spec.allowedNamespaces`, `ModelProviderConfig.spec.modelConfigTemplate.allowedNamespaces` | Fails on `from: All` and on `from: Selector` with empty `selector: {}` |
 | `C-0329` sandbox-egress-allowlist | `EgressPolicy.spec.destinations[].origin` | Destinations add origins to a deny baseline. Fails when wildcard `*.` is placed directly over a multi-label public suffix |
@@ -455,7 +460,7 @@ the exact metadata, scoring, and remediation definitions for all seven controls 
 |---|---|---|---|---|---|
 | `C-0323` | Kagent model credential source | **9.0** | `kagent-model-credential-source` | Ensure model provider credentials reference a Kubernetes Secret rather than passing caller tokens or omitting secrets. | Disable `spec.tokenPassthrough` and configure `spec.apiKeySecret` to reference a Kubernetes Secret containing the provider credential. |
 | `C-0324` | Kagent TLS verification disabled | **8.0** | `kagent-tls-verification-disabled` | Ensure TLS certificate verification is enforced for connections to model providers and remote MCP tool servers. | Set `spec.tls.disableVerify` to `false` or omit the `tls` configuration on `ModelConfig` and `RemoteMCPServer` resources. |
-| `C-0325` | Kagent inline credentials | **7.0** | `kagent-inline-credentials` | Ensure credentials and API tokens are not embedded inline in headers, default configs, or container environments. | Replace inline string values with `valueFrom.secretKeyRef` in `headersFrom`, and avoid embedding sensitive tokens in `defaultHeaders` or `spec.env`. |
+| `C-0325` | Kagent inline credentials | **7.0** | `kagent-inline-credentials` | Ensure credentials and API tokens are not embedded inline in headers, default configs, or container environments. | Replace inline header values with `headersFrom[].valueFrom` (`type: Secret`, `name`, `key`), and avoid embedding sensitive tokens in `defaultHeaders` or `spec.env`. |
 | `C-0326` | Kagent plaintext upstream endpoint | **7.0** | `kagent-plaintext-upstream-endpoint` | Ensure all upstream endpoints (model providers, MCP servers, and egress origins) use encrypted HTTPS schemes. | Replace `http://` URLs with `https://` across `RemoteMCPServer.spec.url`, `ModelConfig` provider base URLs, and `EgressPolicy.spec.destinations`. |
 | `C-0327` | Kagent MCP server unauthenticated | **8.0** | `kagent-mcp-server-unauthenticated` | Ensure remote MCP servers declare an authentication mechanism before tool execution is permitted. | Provide an authentication header in `spec.headersFrom`, or enable `spec.tokenPassthrough` or `spec.actorJwt` on `RemoteMCPServer`. |
 | `C-0328` | Kagent cross-namespace reference scope | **7.0** | `kagent-cross-namespace-reference-scope` | Ensure cross-namespace access to model configs and tool servers is restricted to bounded selectors or same namespace. | Set `spec.allowedNamespaces.from` to `Same` (default), or use `Selector` with specific `matchLabels` rather than `All` or empty `{}`. |
@@ -537,6 +542,8 @@ All fixtures must validate against the pinned Kagent v1.0.1 CRD schemas
   - `success-referenced`: `RemoteMCPServer` using `valueFrom: {type: Secret, name: mcp-auth-secret, key: token}`, `Harness` with non-credential `spec.env`.
 - **`C-0326` (plaintext endpoints):**
   - `failed-remote-mcp`: `RemoteMCPServer` with `http://` URL.
+  - `failed-uppercase-scheme`: `RemoteMCPServer` with `HTTP://` URL and `tls` set
+    (admitted by the CRD, kagent-dev/kagent#3757).
   - `failed-provider-endpoint`: `ModelConfig` with `http://` in `baseUrl` or `authUrl`.
   - `failed-egress-origin`: `EgressPolicy` with `http://` origin.
   - `success-https`: All URLs and origins using `https://`.
@@ -563,6 +570,10 @@ All fixtures must validate against the pinned Kagent v1.0.1 CRD schemas
    helm install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent \
      --version 1.0.1 --namespace kagent
    ```
+   On a default install the controller does not become ready: it waits for the
+   `kagent-postgres-owner` and `kagent-postgres-readwrite` Secrets, which the chart does
+   not create. The scan only reads the custom resources Helm creates, so do not wait for
+   the controller rollout.
 2. Export the local `regolibrary` bundle:
    ```sh
    OUTPUT=release python scripts/export.py
@@ -932,3 +943,17 @@ Recorded so reviewers can see what moved rather than re-reading the whole docume
 - **Stock install verification:** Verified the exact custom resources rendered by
   stock `helm/kagent` (`default-model-config`, `kagent-tool-server`, and `kagent-api`)
   and documented the expected 4 findings in the findings matrix.
+
+### Round five: follow-up to #43 review (#44)
+
+- **`C-0325` remediation:** `headersFrom[].valueFrom` takes `{type, name, key}`; the
+  remediation text no longer mentions `valueFrom.secretKeyRef`, which does not exist in
+  the v1.0.1 schema.
+- **Stock install findings:** Confirmed on a kind cluster (v1.37.0) with the released
+  1.0.1 charts. The chart creates `default-model-config`, `kagent-tool-server` and
+  `kagent-api`, with no `headersFrom`, `tokenPassthrough` or `actorJwt`, so the matrix
+  holds: 2 findings each on `C-0326` and `C-0327`.
+- **E2E:** Noted that the controller does not become ready on a default install and
+  that the scan does not need it.
+- **`C-0326`:** The scheme is matched case-insensitively, with a fixture for
+  `HTTP://`, because Kagent's CEL check admits it (kagent-dev/kagent#3757).
