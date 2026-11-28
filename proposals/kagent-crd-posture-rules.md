@@ -258,6 +258,14 @@ The URL lives across several resources and provider sub-objects:
 Note: `foundry.endpointFrom` reads from a ConfigMap and cannot be judged from the CR
 alone, so it is excluded. `ToolServer` from 0.10.x is removed and not matched.
 
+The scheme check is case-insensitive: compare `lower(url)`, not `url`, against
+`http://`. Schemes are case-insensitive (RFC 3986), and most of these fields are plain
+strings in the v1.0.1 schema, so `HTTP://` is admitted. Only `gemini.baseUrl` and
+`EgressPolicy` origins have a lowercase `^https?://` pattern. Kagent's own
+tls-on-`http://` CEL rule on `RemoteMCPServer` is case-sensitive as well, so
+`HTTP://` with `spec.tls` set is admitted
+([kagent-dev/kagent#3757](https://github.com/kagent-dev/kagent/issues/3757)).
+
 **`kagent-mcp-server-unauthenticated` → `C-0327`**
 Fails when a `RemoteMCPServer` declares no authentication mechanism. An unauthenticated
 MCP endpoint is a tool surface that anything reachable in the network may invoke.
@@ -455,7 +463,7 @@ the exact metadata, scoring, and remediation definitions for all seven controls 
 |---|---|---|---|---|---|
 | `C-0323` | Kagent model credential source | **9.0** | `kagent-model-credential-source` | Ensure model provider credentials reference a Kubernetes Secret rather than passing caller tokens or omitting secrets. | Disable `spec.tokenPassthrough` and configure `spec.apiKeySecret` to reference a Kubernetes Secret containing the provider credential. |
 | `C-0324` | Kagent TLS verification disabled | **8.0** | `kagent-tls-verification-disabled` | Ensure TLS certificate verification is enforced for connections to model providers and remote MCP tool servers. | Set `spec.tls.disableVerify` to `false` or omit the `tls` configuration on `ModelConfig` and `RemoteMCPServer` resources. |
-| `C-0325` | Kagent inline credentials | **7.0** | `kagent-inline-credentials` | Ensure credentials and API tokens are not embedded inline in headers, default configs, or container environments. | Replace inline string values with `valueFrom.secretKeyRef` in `headersFrom`, and avoid embedding sensitive tokens in `defaultHeaders` or `spec.env`. |
+| `C-0325` | Kagent inline credentials | **7.0** | `kagent-inline-credentials` | Ensure credentials and API tokens are not embedded inline in headers, default configs, or container environments. | Move inline header values to `headersFrom[].valueFrom` with `type: Secret`, `name` and `key`, and avoid embedding sensitive tokens in `defaultHeaders` or `spec.env`. |
 | `C-0326` | Kagent plaintext upstream endpoint | **7.0** | `kagent-plaintext-upstream-endpoint` | Ensure all upstream endpoints (model providers, MCP servers, and egress origins) use encrypted HTTPS schemes. | Replace `http://` URLs with `https://` across `RemoteMCPServer.spec.url`, `ModelConfig` provider base URLs, and `EgressPolicy.spec.destinations`. |
 | `C-0327` | Kagent MCP server unauthenticated | **8.0** | `kagent-mcp-server-unauthenticated` | Ensure remote MCP servers declare an authentication mechanism before tool execution is permitted. | Provide an authentication header in `spec.headersFrom`, or enable `spec.tokenPassthrough` or `spec.actorJwt` on `RemoteMCPServer`. |
 | `C-0328` | Kagent cross-namespace reference scope | **7.0** | `kagent-cross-namespace-reference-scope` | Ensure cross-namespace access to model configs and tool servers is restricted to bounded selectors or same namespace. | Set `spec.allowedNamespaces.from` to `Same` (default), or use `Selector` with specific `matchLabels` rather than `All` or empty `{}`. |
@@ -563,6 +571,11 @@ All fixtures must validate against the pinned Kagent v1.0.1 CRD schemas
    helm install kagent oci://ghcr.io/kagent-dev/kagent/helm/kagent \
      --version 1.0.1 --namespace kagent
    ```
+   With default values the controller does not become ready: it waits for the
+   `kagent-postgres-owner` and `kagent-postgres-readwrite` Secrets of an external
+   Postgres. The scan doesn't need it. It only reads the custom resources Helm creates
+   (`default-model-config`, `kagent-tool-server`, `kagent-api`), which exist as soon
+   as the release is installed.
 2. Export the local `regolibrary` bundle:
    ```sh
    OUTPUT=release python scripts/export.py
@@ -783,6 +796,13 @@ A default Kagent v1.0.1 Helm install (`helm/kagent`) deploys three custom resour
 2. `RemoteMCPServer` `kagent-tool-server` (from `toolserver-kagent.yaml`): configures the built-in tool server over HTTP without auth.
 3. `RemoteMCPServer` `kagent-api` (from `toolserver-api.yaml`): configures controller API tools over HTTP without auth.
 
+These three resources, and the absence of any `Agent`, `AgentTemplate`, `EgressPolicy`,
+`Harness`, `ModelProviderConfig` or `SandboxTemplate`, were confirmed on a live kind
+cluster (Kubernetes v1.37.0) with the released 1.0.1 charts
+([#44](https://github.com/kubescape/designs-and-proposals/issues/44)). The live specs
+match the `helm template` render apart from API defaults that no control reads
+(`stream: true`, `protocol: STREAMABLE_HTTP` on the tool server, `terminateOnClose: true`).
+
 The matrix below differentiates the stock install baseline from the test manifest suites:
 
 | Control ID | Stock Helm Install Findings (`default-model-config`, `kagent-tool-server`, `kagent-api`) | Insecure Manifest Set | Secure Manifest Set |
@@ -931,4 +951,5 @@ Recorded so reviewers can see what moved rather than re-reading the whole docume
   required `description` on `RemoteMCPServer`, and `{type, name, key}` on `valueFrom`).
 - **Stock install verification:** Verified the exact custom resources rendered by
   stock `helm/kagent` (`default-model-config`, `kagent-tool-server`, and `kagent-api`)
-  and documented the expected 4 findings in the findings matrix.
+  and documented the expected 4 findings in the findings matrix. The same resources
+  were then confirmed on a live kind cluster with the released 1.0.1 charts (#44).
