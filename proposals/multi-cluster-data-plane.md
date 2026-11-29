@@ -2,10 +2,10 @@
 
 | | |
 |---|---|
-| Status | Ready for implementation |
+| Status | Draft – discussion |
 | Author | Bezalel Brandwine <bez@softwine.net> |
 | Date | 2026-11-26 |
-| Related work | [synchronizer](https://github.com/kubescape/synchronizer) |
+| Related work | [synchronizer](https://github.com/kubescape/synchronizer), [multi-cluster-fleet-posture-aggregation.md](multi-cluster-fleet-posture-aggregation.md), [synchronizer-kafka-message-queue.md](synchronizer-kafka-message-queue.md) |
 
 ## Summary
 
@@ -14,6 +14,14 @@ clusters have no cross-cluster view. This proposal adds a new, dedicated **hub
 service**: a read-only data plane (not a control plane) fed by the existing
 synchronizer.
 
+## Relation to existing work
+
+**[multi-cluster-fleet-posture-aggregation.md](multi-cluster-fleet-posture-aggregation.md)** is complementary, not superseded. It aggregates posture at scan time, in the CLI, with no long-lived service. The hub is a continuously synced service, covers vulnerability and runtime data as well, and serves a UI/API. Ad-hoc audit vs. standing fleet view — different tools for different moments.
+
+**[synchronizer-kafka-message-queue.md](synchronizer-kafka-message-queue.md)** swaps the message queue behind the synchronizer server's existing backend adapter. The hub does not use that backend at all: it is an independent implementation of the same adapter interface (see Sync endpoint below). The two proposals do not conflict; either can land without the other.
+
+**Why a new service** rather than extending the existing server: the synchronizer server is a protocol library plus backend adapters that today target a SaaS pipeline (Pulsar/Kafka). A self-hosted read path with storage, query API and UI is a different deployable with a different lifecycle; folding it into that server would couple the OSS hub to the SaaS pipeline.
+
 ## Mockup walkthrough
 
 ![Hub mockup walkthrough](img/multi-cluster-data-plane.gif)
@@ -21,6 +29,9 @@ synchronizer.
 A clickable mockup (vanilla HTML/JS/CSS, mock data) covering all the flows
 below: clusters, vulnerabilities, compliance, workload detail with per-kind
 raw YAML, the REST API explorer, and settings.
+
+> Illustration only. The mockup and any actual code are out of scope for this
+> proposal; it exists solely to convey the intended UX.
 
 ## UX
 
@@ -64,7 +75,7 @@ Switching contexts is the only "multi-cluster" tool.
 1. REST API mirrors the UI: `/api/v1/clusters`, `/api/v1/vulnerabilities`, etc.
 2. Any synced object is fetchable in full via `/api/v1/raw/<cluster>/<kind>/<namespace>/<name>`, as JSON or YAML (`?format=yaml`).
 3. The hub serves its own OpenAPI spec at `/api/v1/openapi.yaml`; the UI has a REST API page to browse endpoints, try requests, and download the spec.
-4. Prometheus `/metrics` exposes per-cluster severity counts for Grafana.
+4. Prometheus `/metrics` exposes severity counts for Grafana, labelled by `cluster` and `severity` only, cardinality is bounded at clusters × 4.
 5. Full raw objects are readable straight from the object store, laid out as `<cluster>/<kind>/<namespace>/<name>.json`, for users who just want files.
 
 ### Flow 6: Day-2 operations
@@ -108,9 +119,9 @@ flowchart LR
 
 ### Components
 
-**Sync endpoint.** Reuses the synchronizer server-side protocol library
-(websocket, existing auth, reconnect, checksums). Minor changes allowed, e.g.
-a hub capability flag. One connection per cluster; target scale ~50.
+**Sync endpoint.** Imports the synchronizer Go module (`github.com/kubescape/synchronizer`): the `core` protocol engine (websocket, reconnect, checksums, batching), the `domain` types, and the `adapters.Adapter` interface. The hub is a new implementation of that interface — the same plug point used by `adapters/backend/v1` — so the Pulsar/Kafka backend packages are simply not imported. Auth reuses the existing header scheme (`X-API-ACCOUNT`, `X-API-KEY`, `X-API-CLUSTER`), validated against the hub's own credentials table instead of a SaaS backend.
+Expected upstream changes: none to the wire protocol; at most exporting server bootstrap helpers (the author is a synchronizer maintainer).
+One connection per cluster; target scale ~50.
 
 **Ingester.** Consumes object events (put/delete/patch). Writes the full JSON
 to the object store and an extracted summary row to the SQL index. Idempotent;
@@ -124,7 +135,7 @@ edit overrides it. The "Add cluster" command is rendered from this value.
 
 **Object store.** S3-compatible (MinIO bundled, any S3 in production). Source
 of truth for raw objects. Layout: `<cluster>/<kind>/<namespace>/<name>.json`.
-Users may read it directly; the API is a convenience, not a gate.
+Only the hub holds object-store credentials by default; exposing the bucket directly to users is an operator decision (see Security).
 
 **REST API.** Read-only. Listing/filtering/aggregation from the SQL index;
 single-object fetch proxied from the object store, served as JSON or YAML.
@@ -137,10 +148,10 @@ REST API explorer (OpenAPI spec + try-it), and settings.
 ### Data flow
 
 1. Synchronizer watches configured kinds and streams changes to the hub.
-2. Ingester verifies checksum, writes blob, upserts index row in one unit.
-3. Deletes remove both the blob and the row.
+2. Ingester verifies checksum, writes the blob first, then upserts the index row. Blob and row cannot be atomic across S3 and SQL; a blob without a row is invisible to queries and therefore harmless.
+3. Deletes remove the index row first, then the blob.
 4. On reconnect the existing full-sync handshake replays current state;
-   objects missing from the replay are garbage-collected per cluster.
+   objects missing from the replay are garbage-collected per cluster. The same GC pass removes orphan blobs left by interrupted writes.
 
 ### Key decisions
 
@@ -152,6 +163,17 @@ REST API explorer (OpenAPI spec + try-it), and settings.
 - **Single tenant.** One hub, one team, one read credential. Multi-tenancy is
   a non-goal for v1.
 
+### Security
+
+- **Data scope.** The hub inherits the synchronizer's existing resource list:
+  Kubescape CRDs, workloads, and cluster configuration (RBAC, network policies, services, ingresses — and ConfigMaps, synced in full today).
+  Secrets are never synced. Operators who consider ConfigMaps or RBAC sensitive should exclude them via the member-cluster kind allowlist (Flow 3); the hub cannot receive what the cluster does not send.
+- **Member cluster credentials.** Issued per cluster by the hub (account + access key, stored hashed), sent via the existing synchronizer headers.
+  Revocation (Flow 6) deletes the record and closes the websocket.
+- **UI/API access.** Deliberately simple: one read-only credential, optionally (maybe in the future) replaced by an OIDC/OAuth2 integration. Maybe with a few supported roles. Fine-grained access rights are a non-goal in this stage.
+- **TLS.** Standard ingress / in-cluster TLS termination; a deployment concern, outside this proposal.
+- **Object store exposure.** The hub needs its own object-store credentials; nothing else does. Direct bucket access for users is an operator decision, and should default to off.
+
 ### Failure modes
 
 - Hub down: clusters buffer nothing; on reconnect, full-sync restores state.
@@ -160,6 +182,4 @@ REST API explorer (OpenAPI spec + try-it), and settings.
 
 ### Sizing (50 clusters)
 
-Index stays small (~rows = objects, ~10⁵–10⁶). SQLite is fine to ~10 clusters;
-recommend Postgres beyond that. Object store growth is bounded by latest-state
-semantics.
+Index stays small (~rows = objects, ~10⁵–10⁶). The default SQLite install is documented for up to 10 clusters; the Helm chart recommends Postgres beyond that. Object store growth is bounded by latest-state semantics.
