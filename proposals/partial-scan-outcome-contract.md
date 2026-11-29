@@ -1,10 +1,10 @@
 # Proposal: Explicit Completion and Partial-Result Contract for Posture Scans
 
-- **Status:** Draft – discussion
+- **Status:** Proposed for final review. Phase 1 may proceed. HTTP integration is deferred.
 - **Author:** [@ye11oc4t](https://github.com/ye11oc4t)
-- **Date:** 2026-08-25 (updated 2026-11-15)
-- **Scope:** Kubescape core scan API, OPA processors, CLI, HTTP handlers,
-  report serialization and submission
+- **Date:** 2026-08-25 (updated 2026-11-29)
+- **Scope:** Kubescape core scan API, OPA processors, CLI, and report
+  serialization and submission (HTTP integration deferred to a follow-up round)
 - **Tracking:** [kubescape/kubescape#3244](https://github.com/kubescape/kubescape/issues/3244)
 - **Related:** [bounded eager fix](https://github.com/kubescape/kubescape/pull/3243),
   [rule-error behavior](https://github.com/kubescape/kubescape/pull/4832),
@@ -90,9 +90,8 @@ Earlier OPA error work established fail-closed evaluation and preservation of sk
 - Define when accumulated processor state is safe to finalize and serialize.
 - Make finalization common and idempotent across eager and streaming paths.
 - Ensure serialized partial artifacts identify themselves deterministically as partial.
-- Mark final versus provisional coverage and scores explicitly.
-- Record completed and unprocessed work when that information is known.
-- Keep CLI, HTTP, library, and reporter behavior consistent with the same outcome.
+- In the first release of the outcome API, omit scores on partial reports and record completed and unprocessed scopes explicitly.
+- Keep CLI, library, and reporter behavior consistent with the same outcome (with HTTP deferred to a follow-up round).
 - Preserve exactly-once writer closure on success, partial failure, and fatal failure.
 
 ### 3.2 Non-goals
@@ -104,6 +103,8 @@ Earlier OPA error work established fail-closed evaluation and preservation of sk
 - Redefining Kubernetes GVR coverage to include every processing failure.
 - Uploading partial results through the current complete-report protocol.
 - Guaranteeing a partial artifact for every error.
+- Emitting provisional numeric scores in the first release of the outcome API.
+- Integrating HTTP handlers and response envelopes in this round (deferred until there is a concrete need).
 
 ## 4. Terminology and invariants
 
@@ -169,7 +170,7 @@ func (ks *Kubescape) ScanWithOutcome(
 
 `FailedStage` is empty for `complete` and identifies the primary scan-production failure for `partial` and `failed`. Output and submission are intentionally not `ScanStage` values because they operate on an already-produced result.
 
-The exact package placement and scan-stage granularity are open design questions. The normative requirement is that completion be inspectable without invoking a printer and without parsing an error string.
+`ScanWithOutcome` returns the new `ScanOutcome` type, and its shared outcome types (`ScanOutcome`, `ScanCompletion`, and `ScanStage`) live in a small dedicated package that `core`, CLI, and future HTTP callers can all import without dependency cycles. Completion must be inspectable without invoking a printer and without parsing an error string.
 
 ### 5.2 Compatibility wrapper
 
@@ -207,7 +208,7 @@ A typed `PartialScanError` may be provided as a convenience, but it is not a sub
 
 ### 5.4 Artifact-delivery outcome
 
-Artifact delivery is orthogonal to scan completion. A shared caller-level representation may use the following shape:
+Artifact delivery is orthogonal to scan completion. Delivery status remains **local to each caller** in the initial rollout rather than a shared cross-package public type. Callers should model delivery locally with the following normative semantics:
 
 ```go
 type ArtifactDeliveryStatus string
@@ -261,8 +262,8 @@ Eager and streaming processors should call one common finalization operation tha
 3. aggregates per-resource results;
 4. marks controls and resources that cannot be evaluated under the partial state;
 5. calculates summaries;
-6. calculates and reweights scores only when their required inputs are known; and
-7. records whether derived values are final or provisional.
+6. for complete scans, calculates and reweights scores as today; and
+7. in the first release of the outcome API, omits scores on partial reports and records completed and unprocessed scopes.
 
 The finalizer must be idempotent. Repeated calls must not duplicate resources, double-count summaries, reweight scores twice, or change completion metadata.
 
@@ -334,7 +335,6 @@ Machine-readable posture output gains an additive metadata block. A representati
     ],
     "completedScopes": ["resident", "namespace/default"],
     "unprocessedScopes": ["namespace/payments"],
-    "scores": "provisional",
     "coverage": "provisional",
     "skippedScanStages": ["enrichment"]
   }
@@ -346,21 +346,21 @@ Field names may follow the owning report package's conventions. The semantics ar
 - every serialized partial posture report contains `scanCompletion.status: partial`;
 - partial reports identify the failing scan stage;
 - reason codes are stable and messages are sanitized;
-- completed and unprocessed work are included only when known;
-- score and coverage finality are explicit; and
+- completed and unprocessed scopes are included when known;
+- in the first release of the outcome API, partial reports omit scores entirely rather than emitting provisional numeric scores; and
 - skipped scan-production stages are distinguished from stages that ran and found nothing.
 
 Reports produced by the new outcome API include `scanCompletion.status` for both
 **complete** and **partial** scans. A **failed** scan produces no posture report.
 This is an additive wire change, not a byte-identical-output guarantee; consumers
-with closed schemas must accept the new field before migrating. JSON, YAML,
-programmatic JSON and HTTP canonical artifacts must all preserve the marker.
+with closed schemas must accept the new field before migrating. JSON, YAML, and
+programmatic JSON artifacts produced by the new API must all preserve the marker.
 Partial-capable printers must explicitly declare support; other formats reject
 partial rendering until they have an agreed representation.
 
 The existing v1 JSON framework object/array representation remains on the legacy
-scan API. CLI and HTTP select that path automatically for v1 JSON; direct new-API
-calls reject it before creating output writers. Users must select v2 JSON to
+scan API. The CLI selects that path automatically for v1 JSON; direct new-API
+calls reject v1 JSON before creating output writers. Users must select v2 JSON to
 receive the explicit outcome contract. A silent terminal UI does not suppress
 the completion marker in the separate machine-readable artifact.
 
@@ -387,7 +387,7 @@ Completion metadata may reference those existing gaps, but it is a separate conc
 
 ### 7.4 Scores and coverage
 
-Partial finalization may calculate scores or coverage for completed work if consumers need those values, but it must label them provisional unless every input required for the complete-scan value is known.
+In the first release of the outcome API, partial reports **omit scores entirely** and expose only completed and unprocessed scopes. Provisional numeric scores are deferred to avoid downstream misinterpretation until a dedicated consumer contract is needed. Coverage on partial reports remains explicitly non-final (`coverage: provisional`).
 
 Threshold evaluation must not replace the primary scan error. If a partial result also violates a configured threshold, the scan still fails primarily because processing did not complete. Threshold details may be attached as secondary diagnostics.
 
@@ -401,16 +401,9 @@ Threshold evaluation must not replace the primary scan error. If a partial resul
 
 Rendering records a separate delivery outcome. A render failure after `complete` leaves the scan complete and exits non-zero for the delivery error. If rendering a `partial` result also fails, the CLI reports the scan error as primary and the delivery error as secondary while preserving both for `errors.Is`/`errors.As`. A threshold failure ranks after scan and delivery errors and never replaces either. Writer closure remains exactly once.
 
-### 8.2 HTTP
+### 8.2 HTTP (Deferred)
 
-HTTP callers preserve a canonical partial artifact together with typed scan and delivery status. The transport mapping must make it impossible to confuse “the scan completed,” “a partial scan was finalized,” and “artifact persistence or response delivery failed.”
-
-The precise status-code and response-envelope choice belongs to the HTTP API owner, but the response must expose:
-
-- completion state;
-- primary failure stage and stable reason code; and
-- the artifact or a stable reference to it when completion is partial; and
-- a separate delivery failure when persistence or response writing did not succeed.
+HTTP integration is explicitly **deferred out of this round** and will be picked up in a follow-up proposal and PR when there is a concrete need. Placing `ScanOutcome` and its enums in a small shared package ensures future HTTP handlers can adopt the same contract without breaking core or CLI callers.
 
 ### 8.3 Library
 
@@ -456,11 +449,12 @@ kubescape/kubescape#4902 retain their fail-on-error behavior and do not acquire
 partial-result semantics implicitly. The baseline also includes
 kubescape/kubescape#4939's JSON/YAML nil-report dispatch guard.
 
-A candidate Phase 1 refactor is published as Draft
-[kubescape/kubescape#4960](https://github.com/kubescape/kubescape/pull/4960) so
-the finalization boundary can be reviewed concretely. It adds no public outcome
-API or serialization contract and does not imply agreement on the questions in
-section 14. No follow-on implementation PRs have been opened.
+Phase 1 is published as
+[kubescape/kubescape#4960](https://github.com/kubescape/kubescape/pull/4960) and
+is approved to proceed now. Maintainer direction on 2026-11-26 settled the core
+Phase 2–4 scope (new `ScanOutcome` in a small shared package, explicit complete
+and partial markers on new-API JSON/YAML with v1 JSON staying legacy, no scores on partial reports
+in the first release of the outcome API, caller-local delivery status, and HTTP deferred).
 
 Open kubescape/kubescape#4925 addresses global deferred truncation and needs
 coordination with Phase 3's deferred writer acquisition; it is not a prerequisite
@@ -479,11 +473,11 @@ The bounded caller-boundary fixes in #3242 and #3243 may preserve an eager sessi
 
 ### Phase 2 — finalized partial state and typed core outcomes
 
-- Add `ScanOutcome` or the agreed equivalent.
+- Add `ScanOutcome` returned by `ScanWithOutcome`, placing its shared types in a small package importable by `core`, CLI, and future HTTP callers.
 - Define accepted resources, completed evaluations and legal finalization points.
 - Retain an interrupted scope's resources before exposing its completed verdicts.
 - Cancel and join the producer before partial finalization; preserve error identity.
-- Mark scores and coverage final or provisional.
+- In the first release of the outcome API, omit scores on partial reports and record completed and unprocessed scopes.
 - Mark unprocessed work without converting failures into passes.
 - Preserve existing `Scan` as a compatibility wrapper.
 - Preserve writer ownership on both the legacy and outcome API paths.
@@ -503,15 +497,9 @@ The bounded caller-boundary fixes in #3242 and #3243 may preserve an eager sessi
 - Exclude partial measurements from final fleet scoring and preserve failure status.
 - Preserve privacy options, dry-run behavior and complete-scan threshold behavior.
 
-### Phase 5 — HTTP integration
+### Phase 5 — HTTP integration (Deferred)
 
-- Preserve a local canonical partial artifact without invoking operator storage,
-  overwriting complete cluster state, or sweeping records missing from the scan.
-- Use a distinct partial response envelope with artifact/reference and separate
-  delivery status in synchronous responses, polling and completion callbacks.
-- The proposed transport mapping uses HTTP 500 for incomplete scans and a
-  `partialScan` response type. This mapping is subject to HTTP API owner review.
-- Publish canonical JSON atomically and preserve it when sidecar rendering fails.
+Deferred out of this round. When a concrete HTTP need arises, a follow-up PR will define the HTTP status-code and response-envelope mapping on top of the shared `ScanOutcome` package without mutating operator storage or overwriting complete cluster state.
 
 ### Verification in every phase
 
@@ -578,7 +566,7 @@ Tests assert all three invariants:
 - Resource results are neither duplicated nor dropped.
 - Score reweighting occurs at most once.
 - Completed and unprocessed scopes have deterministic order.
-- A provisional value is never labeled final.
+- In the first release of the outcome API, partial reports omit scores and never label incomplete coverage or scopes as final.
 
 ### 12.3 Error and lifecycle properties
 
@@ -606,27 +594,29 @@ for every `ScanWithOutcome` return.
 - [ ] Pre-result failures remain fatal and are not serialized as posture reports.
 - [ ] Partial metadata is deterministic in JSON, YAML, and programmatic output.
 - [ ] CLI emits partial output only with a non-zero exit; thresholds do not replace the primary error.
-- [ ] HTTP exposes both the artifact and typed failure status.
+- [ ] In the first release of the outcome API, partial reports omit scores and expose only completed and unprocessed scopes.
 - [ ] Partial output is not uploaded as a complete report.
-- [ ] Render, persistence, HTTP response, and submission failures remain separate from `ScanCompletion` and `ScanOutcome.Err`.
+- [ ] Caller-local render, persistence, and submission failures remain separate from `ScanCompletion` and `ScanOutcome.Err`.
 - [ ] New API reports require explicit complete/partial metadata; legacy absence means unspecified; failed scans emit no posture report.
 - [ ] Writer closure remains exactly once across fatal, partial, and success paths.
 - [ ] `errors.Is` and `errors.As` work for cancellation, deadline, evaluator, and producer errors.
 - [ ] Eager and streaming failure-injection tests pass under `-race`.
 
-## 14. Open questions
+## 14. Decisions and remaining open questions
 
-1. Should the public type be `ScanOutcome`, or should an existing result type gain completion fields?
-2. Which package owns `ScanCompletion` and `ScanStage` so that core, CLI, HTTP, and report serialization do not create dependency cycles?
-3. Which score and coverage fields are meaningful for completed scopes, and should provisional numeric values be emitted by default?
-4. What is the minimum deterministic scope identity required for streaming reports without increasing collection-memory bounds?
-5. Should `ArtifactDeliveryOutcome` be a shared public type or a small caller-local interface with normative semantics?
-6. What HTTP status and envelope best preserve both a partial artifact and independent delivery failure?
-7. Which failure reason codes belong in the stable report schema for the first version?
+### Resolved decisions (2026-11-26)
 
-Draft implementation may be used to test feasibility, but no public API,
-serialization, CLI, or HTTP phase should be treated as ready until these
-questions are answered.
+1. **Public type:** `ScanWithOutcome` returns a new `ScanOutcome` type rather than overloading an existing result type.
+2. **Package ownership:** `ScanOutcome`, `ScanCompletion`, and `ScanStage` live in a small shared package that `core`, CLI, and future HTTP callers can all import without dependency cycles.
+3. **Output & scores:** New-API JSON and YAML explicitly mark both `complete` and `partial` states, while v1 JSON stays on the legacy path. In the first release of the outcome API, partial reports omit scores entirely and report only completed and unprocessed scopes.
+4. **Delivery status:** Delivery status remains local to each caller for now rather than a shared cross-package type.
+5. **HTTP scope:** HTTP integration is deferred out of this round until there is a concrete need.
+6. **Phase 1 rollout:** [kubescape/kubescape#4960](https://github.com/kubescape/kubescape/pull/4960) (shared idempotent finalizer) is approved to proceed immediately.
+
+### Remaining implementation details
+
+1. Minimum deterministic scope identity for streaming reports without increasing collection-memory bounds.
+2. Initial set of stable failure reason codes for partial outcomes.
 
 ## 15. References
 
