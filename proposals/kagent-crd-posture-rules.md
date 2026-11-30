@@ -211,7 +211,9 @@ statement checkable.
 
 In Kagent v1.0.x, `tls` carries only `disableVerify` (`caCertSecretRef` and
 `disableSystemCAs` from older schemas were removed). On `RemoteMCPServer`, the CRD's
-CEL validation strictly forbids setting `tls` when the URL uses the `http://` scheme.
+CEL validation forbids setting `tls` when the URL uses the `http://` scheme. That check
+compares the scheme case-sensitively, so `HTTP://` with `tls` set is admitted
+(kagent-dev/kagent#3757).
 
 **`kagent-inline-credentials` → `C-0325`**
 Credential material must be referenced from Kubernetes Secrets, not embedded inline.
@@ -404,7 +406,7 @@ carry each field.
 | `C-0323` model-credential-source | `ModelConfig`: `spec.apiKeySecret`, `spec.apiKeySecretKey`, `spec.tokenPassthrough`, `spec.actorJwt`. `ModelProviderConfig`: `spec.modelConfigTemplate.auth` | `tokenPassthrough` unconditionally fails. `actorJwt` passes. `spec.apiKeySecret` and `spec.apiKeySecretKey` are string fields. CEL permits omitting `apiKeySecretKey` for `SAPAICore`; rule passes if `apiKeySecret` is present. `Mistral` requires `apiKeySecret` |
 | `C-0324` tls-verification-disabled | `ModelConfig.spec.tls.disableVerify`, `RemoteMCPServer.spec.tls.disableVerify` | `tls` carries only `disableVerify`. RemoteMCPServer CEL forbids `tls` on `http://` URLs |
 | `C-0325` inline-credentials | `RemoteMCPServer.spec.headersFrom[].value`, `ModelConfig.spec.azureOpenAI.azureAdToken`, `ModelConfig.spec.defaultHeaders`, `Harness.spec.env[].value`, `SandboxTemplate.spec.env[].value` | Evaluates case-insensitive credential patterns against header and env names. See below |
-| `C-0326` plaintext-upstream-endpoint | `RemoteMCPServer.spec.url`, `ModelProviderConfig.spec.endpoint`, `ModelConfig.spec.{openAI,anthropic,gemini,mistral}.baseUrl`, `ModelConfig.spec.azureOpenAI.azureEndpoint`, `ModelConfig.spec.foundry.endpoint`, `ModelConfig.spec.sapAICore.{baseUrl,authUrl}`, `ModelConfig.spec.ollama.host`, `EgressPolicy.spec.destinations[].origin` | Fails on `http://` prefix. `foundry.endpointFrom` reads a ConfigMap and is skipped |
+| `C-0326` plaintext-upstream-endpoint | `RemoteMCPServer.spec.url`, `ModelProviderConfig.spec.endpoint`, `ModelConfig.spec.{openAI,anthropic,gemini,mistral}.baseUrl`, `ModelConfig.spec.azureOpenAI.azureEndpoint`, `ModelConfig.spec.foundry.endpoint`, `ModelConfig.spec.sapAICore.{baseUrl,authUrl}`, `ModelConfig.spec.ollama.host`, `EgressPolicy.spec.destinations[].origin` | Fails on `http://` prefix, scheme compared case-insensitively. `foundry.endpointFrom` reads a ConfigMap and is skipped |
 | `C-0327` mcp-server-unauthenticated | `RemoteMCPServer` | Fails when none of: authentication header in `headersFrom` (via literal `value` or `valueFrom`), `tokenPassthrough == true`, or `actorJwt` is present |
 | `C-0328` cross-namespace-reference-scope | `ModelConfig.spec.allowedNamespaces`, `RemoteMCPServer.spec.allowedNamespaces`, `ModelProviderConfig.spec.modelConfigTemplate.allowedNamespaces` | Fails on `from: All` and on `from: Selector` with empty `selector: {}` |
 | `C-0329` sandbox-egress-allowlist | `EgressPolicy.spec.destinations[].origin` | Destinations add origins to a deny baseline. Fails when wildcard `*.` is placed directly over a multi-label public suffix |
@@ -545,6 +547,8 @@ All fixtures must validate against the pinned Kagent v1.0.1 CRD schemas
   - `success-referenced`: `RemoteMCPServer` using `valueFrom: {type: Secret, name: mcp-auth-secret, key: token}`, `Harness` with non-credential `spec.env`.
 - **`C-0326` (plaintext endpoints):**
   - `failed-remote-mcp`: `RemoteMCPServer` with `http://` URL.
+  - `failed-uppercase-scheme`: `RemoteMCPServer` with `HTTP://` URL and `tls` set
+    (admitted by the CRD, kagent-dev/kagent#3757).
   - `failed-provider-endpoint`: `ModelConfig` with `http://` in `baseUrl` or `authUrl`.
   - `failed-egress-origin`: `EgressPolicy` with `http://` origin.
   - `success-https`: All URLs and origins using `https://`.
@@ -953,3 +957,5 @@ Recorded so reviewers can see what moved rather than re-reading the whole docume
   stock `helm/kagent` (`default-model-config`, `kagent-tool-server`, and `kagent-api`)
   and documented the expected 4 findings in the findings matrix. The same resources
   were then confirmed on a live kind cluster with the released 1.0.1 charts (#44).
+- **`C-0326` scheme:** Matched case-insensitively, with a `failed-uppercase-scheme`
+  fixture, because Kagent's CEL check admits `HTTP://` (kagent-dev/kagent#3757).
