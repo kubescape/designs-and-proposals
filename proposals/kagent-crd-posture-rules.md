@@ -86,7 +86,7 @@ only, not a duplicate control in `cluster` scope.
 
 Rejecting an insecure `Agent` or `ModelConfig` at admission time is the natural
 next step and is deliberately deferred. `agent-sandbox-crd-scanning.md` opened
-that thread and [`cel-admission-rules.md`](cel-admission-rules.md) is the place it
+that thread and [`cel-admission-rules.md`](../cel-admission-rules.md) is the place it
 belongs. The controls proposed here are written so that CEL/VAP variants can be
 derived from them later without changing the rule semantics.
 
@@ -219,8 +219,12 @@ compares the scheme case-sensitively, so `HTTP://` with `tls` set is admitted
 Credential material must be referenced from Kubernetes Secrets, not embedded inline.
 Fails on:
 - `RemoteMCPServer.spec.headersFrom[].value` set where `.valueFrom` (which requires
-  `type: Secret`, `name`, and `key`) should be used, for a header whose name indicates
-  a credential (`Authorization`, `*-Api-Key`, `*-Token`, `Cookie`, and similar).
+  `type`, `name`, and `key`) with `type: Secret` should be used, for a header whose name
+  indicates a credential (`Authorization`, `*-Api-Key`, `*-Token`, `Cookie`, and similar).
+- The same credential header read through `.valueFrom` with `type: ConfigMap`. Kagent
+  v1.0.1 accepts `ConfigMap` and `Secret` there, and a ConfigMap is not meant to hold
+  credentials. `C-0327` treats such a header as authentication and leaves where it is
+  stored to this control (#18).
 - `ModelConfig.spec.azureOpenAI.azureAdToken` set inline as a literal string.
 - `ModelConfig.spec.defaultHeaders` (a `map[string]string`) containing keys that
   match credential-name patterns.
@@ -277,7 +281,9 @@ following is present:
 - `spec.tokenPassthrough == true` (forwards inbound caller token),
 - `spec.actorJwt` is configured (generates caller identity token),
 - An authentication header is declared in `spec.headersFrom[]` (either via literal
-  `value` or via referenced `valueFrom` with `type: Secret`).
+  `value` or via referenced `valueFrom`, with `type: Secret` or `type: ConfigMap`).
+  C-0327 asks whether the server requires authentication at all. Where the credential
+  is stored is C-0325's finding, so a header read from a ConfigMap counts here (#18).
 
 **Authentication header predicate (#18 §4):** A header in `headersFrom[]` qualifies
 as an authentication header if its `name` (compared case-insensitively) matches
@@ -418,6 +424,7 @@ The full list of inline credential paths on v1.0.1 is:
 | Kind | Path | Shape |
 |---|---|---|
 | `RemoteMCPServer` | `spec.headersFrom[].value` | literal string beside `valueFrom`; only the literal is inline. (`valueFrom` requires `{type, name, key}`) |
+| `RemoteMCPServer` | `spec.headersFrom[].valueFrom` with `type: ConfigMap` | credential header read from a ConfigMap (`type` accepts `ConfigMap` and `Secret`) |
 | `ModelConfig` | `spec.azureOpenAI.azureAdToken` | literal string |
 | `ModelConfig` | `spec.defaultHeaders` | `map[string]string` |
 | `Harness` | `spec.env[].value` | items have only `name` and a required `value` |
@@ -464,11 +471,11 @@ the exact metadata, scoring, and remediation definitions for all seven controls 
 | Control ID | Name | Base Score | Rule Name | Description | Remediation |
 |---|---|---|---|---|---|
 | `C-0323` | Kagent model credential source | **9.0** | `kagent-model-credential-source` | Ensure model provider credentials reference a Kubernetes Secret rather than passing caller tokens or omitting secrets. | Disable `spec.tokenPassthrough` and configure `spec.apiKeySecret` to reference a Kubernetes Secret containing the provider credential. |
-| `C-0324` | Kagent TLS verification disabled | **8.0** | `kagent-tls-verification-disabled` | Ensure TLS certificate verification is enforced for connections to model providers and remote MCP tool servers. | Set `spec.tls.disableVerify` to `false` or omit the `tls` configuration on `ModelConfig` and `RemoteMCPServer` resources. |
-| `C-0325` | Kagent inline credentials | **7.0** | `kagent-inline-credentials` | Ensure credentials and API tokens are not embedded inline in headers, default configs, or container environments. | Move inline header values to `headersFrom[].valueFrom` with `type: Secret`, `name` and `key`, and avoid embedding sensitive tokens in `defaultHeaders` or `spec.env`. |
+| `C-0324` | Kagent TLS verification disabled | **7.0** | `kagent-tls-verification-disabled` | Ensure TLS certificate verification is enforced for connections to model providers and remote MCP tool servers. | Set `spec.tls.disableVerify` to `false` or omit the `tls` configuration on `ModelConfig` and `RemoteMCPServer` resources. |
+| `C-0325` | Kagent inline credentials | **7.0** | `kagent-inline-credentials` | Ensure credentials and API tokens are not embedded inline in headers, default configs, or container environments. | Move inline header values to `headersFrom[].valueFrom` with `type: Secret`, `name` and `key`, and avoid embedding sensitive tokens in `defaultHeaders` or `spec.env`. Remove `spec.azureOpenAI.azureAdToken`: Kagent doesn't use it and it has no Secret-backed form, so use `apiKeySecret` with a Secret instead. |
 | `C-0326` | Kagent plaintext upstream endpoint | **7.0** | `kagent-plaintext-upstream-endpoint` | Ensure all upstream endpoints (model providers, MCP servers, and egress origins) use encrypted HTTPS schemes. | Replace `http://` URLs with `https://` across `RemoteMCPServer.spec.url`, `ModelConfig` provider base URLs, and `EgressPolicy.spec.destinations`. |
 | `C-0327` | Kagent MCP server unauthenticated | **8.0** | `kagent-mcp-server-unauthenticated` | Ensure remote MCP servers declare an authentication mechanism before tool execution is permitted. | Provide an authentication header in `spec.headersFrom`, or enable `spec.tokenPassthrough` or `spec.actorJwt` on `RemoteMCPServer`. |
-| `C-0328` | Kagent cross-namespace reference scope | **7.0** | `kagent-cross-namespace-reference-scope` | Ensure cross-namespace access to model configs and tool servers is restricted to bounded selectors or same namespace. | Set `spec.allowedNamespaces.from` to `Same` (default), or use `Selector` with specific `matchLabels` rather than `All` or empty `{}`. |
+| `C-0328` | Kagent cross-namespace reference scope | **7.0** | `kagent-cross-namespace-reference-scope` | Ensure cross-namespace access to model configs and tool servers is restricted to bounded selectors or same namespace. | Set `spec.allowedNamespaces.from` to `Same` (default), or use `Selector` with specific `matchLabels` rather than `All` or empty `{}`. After narrowing `allowedNamespaces`, update or delete the Agents in other namespaces that reference this resource. Their last compiled revision keeps working until they're recompiled. |
 | `C-0329` | Kagent sandbox egress allowlist | **8.0** | `kagent-sandbox-egress-allowlist` | Ensure sandboxed agent execution does not permit overly broad wildcard egress over public multi-label suffixes. | Restrict `EgressPolicy.spec.destinations[].origin` to specific organizational domains or fully qualified subdomains. |
 
 ### Framework
@@ -544,6 +551,7 @@ All fixtures must validate against the pinned Kagent v1.0.1 CRD schemas
   - `failed-azure-ad-token`: `ModelConfig` with literal `spec.azureOpenAI.azureAdToken`.
   - `failed-default-headers`: `ModelConfig` with `spec.defaultHeaders` containing `X-API-Key`.
   - `failed-env-credential`: `Harness` or `SandboxTemplate` with `spec.env[].name` matching `*_API_KEY`.
+  - `failed-configmap-header`: `RemoteMCPServer` with an `Authorization` header from `valueFrom: {type: ConfigMap, ...}`.
   - `success-referenced`: `RemoteMCPServer` using `valueFrom: {type: Secret, name: mcp-auth-secret, key: token}`, `Harness` with non-credential `spec.env`.
 - **`C-0326` (plaintext endpoints):**
   - `failed-remote-mcp`: `RemoteMCPServer` with `http://` URL.
@@ -556,6 +564,7 @@ All fixtures must validate against the pinned Kagent v1.0.1 CRD schemas
   - `failed-unauthenticated`: `RemoteMCPServer` without `headersFrom`, `tokenPassthrough`, or `actorJwt`.
   - `success-headers`: `RemoteMCPServer` with `Authorization` header in `headersFrom`.
   - `success-tokens`: `RemoteMCPServer` with `tokenPassthrough: true` or `actorJwt`.
+  - `success-configmap-header`: `RemoteMCPServer` with an `Authorization` header from a ConfigMap (passes here, fails `C-0325`).
 - **`C-0328` (cross-namespace scope):**
   - `failed-from-all`: `ModelConfig` or `RemoteMCPServer` with `from: All`.
   - `failed-empty-selector`: `from: Selector` with `selector: {}` or empty match rules (#18 §4).
@@ -902,7 +911,8 @@ directly by existing controls.
 - **Policy predicates:**
   - `C-0323`: `SAPAICore` passes with `apiKeySecret` even if `apiKeySecretKey` is absent.
   - `C-0325`: Evaluates case-insensitive credential patterns on header and env names.
-  - `C-0327`: Authenticated via `tokenPassthrough`, `actorJwt`, or auth header in `headersFrom`.
+  - `C-0327`: Authenticated via `tokenPassthrough`, `actorJwt`, or auth header in `headersFrom`
+    (from a literal, a Secret or a ConfigMap; where it is stored is `C-0325`'s finding).
   - `C-0328`: `from: Selector` with empty `selector: {}` fails.
   - `C-0329`: Evaluates wildcard origins against a curated list of multi-label public
     suffixes in the control inputs.
@@ -959,3 +969,11 @@ Recorded so reviewers can see what moved rather than re-reading the whole docume
   were then confirmed on a live kind cluster with the released 1.0.1 charts (#44).
 - **`C-0326` scheme:** Matched case-insensitively, with a `failed-uppercase-scheme`
   fixture, because Kagent's CEL check admits `HTTP://` (kagent-dev/kagent#3757).
+- **`C-0327` header source (#18):** A credential header from a ConfigMap counts as
+  authentication. Where the credential lives is `C-0325`'s finding, so `C-0325` now also
+  fails a credential header read from a ConfigMap (`valueFrom.type` accepts `ConfigMap`
+  and `Secret` in v1.0.1).
+- **Upstream drift follow-ups (#48):** `C-0324` base score lowered to 7.0, so an
+  unverified TLS connection doesn't score above a plaintext one (`C-0326`, 7.0).
+  `C-0325`'s remediation covers `azureAdToken`, and `C-0328`'s says that narrowing
+  `allowedNamespaces` doesn't revoke revisions that already compiled.
