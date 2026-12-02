@@ -40,9 +40,10 @@ external MCP tool servers, and the Kubernetes API:
   namespaces may attach it as a tool or model provider (`spec.allowedNamespaces`).
 
 Each of these is a checkable field with an unambiguous insecure value, and none of
-them is visible on the `Deployment` the Kagent controller renders. A cluster can
-pass every existing workload control while running an agent that disables TLS
-verification against an MCP server and forwards caller tokens to an LLM provider.
+them is visible on any Pod. On Kagent v1.0.x an agent runs as a Substrate Actor
+inside a shared `WorkerPool` worker pod, so a cluster can pass every existing
+workload control while running an agent that disables TLS verification against an
+MCP server and forwards caller tokens to an LLM provider.
 
 The value is also cumulative: this is the first control set in `regolibrary`
 targeting a specific agent framework's API, and it establishes the pattern (rule
@@ -64,23 +65,48 @@ follow.
 
 ### Pod security on Kagent CRs
 
-`Agent`, `Harness`, and `SandboxTemplate` embed pod-shaped configuration or workload
-templates (`spec.workload.*`, `image`, `command`, `args`, etc.). Writing controls
-against those fields is **explicitly out of scope**, because the Kagent controller
-renders them into a `Deployment` or `Pod` that `regolibrary` already scans — `C-0009`
-(resource limits), `C-0016` (privilege escalation), `C-0017` (read-only root
-filesystem), `C-0048` (hostPath), `C-0237` (image provenance) and their siblings all
-fire on the rendered workload.
+`Harness` and `SandboxTemplate` set the agent's runtime image
+(`spec.workload.image`, plus `command` and `args` on `Harness`) and its `spec.env`.
+Writing workload-security controls against them is **explicitly out of scope**,
+but not because a rendered workload already covers them.
 
-Duplicating them on the CR produces two findings for one misconfiguration and two
-places to keep remediation text correct. The dividing line for this proposal is
-therefore: **a rule earns its place only if the misconfiguration is invisible on
-the generated Deployment.** All seven rules below meet that test.
+On Kagent v1.0.x the controller doesn't render agents into a `Deployment` or `Pod`.
+It compiles an `Agent` or a `SandboxTemplate` into a Substrate `ActorTemplate`, and
+each session or sandbox runs as a Substrate Actor inside a worker pod of the
+`WorkerPool` named in `spec.substrate.workerPoolRef`
+([`sandboxes.md`](https://github.com/kagent-dev/kagent/blob/558e3d761d8ed2b0d23bfef1867a9d1915210121/docs/architecture/sandboxes.md?plain=1#L1-L6),
+[L59-L83](https://github.com/kagent-dev/kagent/blob/558e3d761d8ed2b0d23bfef1867a9d1915210121/docs/architecture/sandboxes.md?plain=1#L59-L83)). A session
+"is not a Kubernetes resource"
+([`runtime-and-lifecycle.md`](https://github.com/kagent-dev/kagent/blob/558e3d761d8ed2b0d23bfef1867a9d1915210121/docs/architecture/runtime-and-lifecycle.md?plain=1#L3-L5)).
+The pods `regolibrary` scans are Substrate's shared worker pods, so `C-0009`,
+`C-0016`, `C-0017`, `C-0048` and their siblings describe the worker, not any one
+agent.
 
-This does cost the shift-left signal in file-scan mode, where no `Deployment`
-exists to scan. That is a known and accepted gap; if it proves painful in practice
-the right fix is a follow-up that scans the CR's workload block in `file` scope
-only, not a duplicate control in `cluster` scope.
+The scope still holds, for these reasons:
+
+- **The CRs have nothing pod-shaped left to check.** `Harness.spec.workload` has
+  only `image`, `command` and `args`, and `SandboxTemplate.spec.workload` has only
+  `image`. Neither has `securityContext`, `resources`, `volumes` or
+  `serviceAccountName`.
+- **Image pinning is enforced by the schema.** Both `workload.image` fields must
+  match `^[^[:space:]@]+@sha256:[a-f0-9]{64}$`
+  ([`Harness`](https://github.com/kagent-dev/kagent/blob/558e3d761d8ed2b0d23bfef1867a9d1915210121/helm/kagent-crds/templates/api.kagent.dev_harnesses.yaml#L243-L249),
+  [`SandboxTemplate`](https://github.com/kagent-dev/kagent/blob/558e3d761d8ed2b0d23bfef1867a9d1915210121/helm/kagent-crds/templates/api.kagent.dev_sandboxtemplates.yaml#L145-L150)),
+  so an unpinned image is rejected at admission.
+- **CPU, memory and sandbox class come from the `WorkerPool` and operator policy**,
+  not from the CR ([`sandboxes.md`](https://github.com/kagent-dev/kagent/blob/558e3d761d8ed2b0d23bfef1867a9d1915210121/docs/architecture/sandboxes.md?plain=1#L59-L63)).
+  The worker image and resource ceilings are what `C-0312`, `C-0313` and `C-0317`
+  in `AgentRuntimeHardening` already check on `WorkerPool`.
+- **Credentials in `spec.env`** are `C-0325`'s finding.
+
+The dividing line for this proposal is therefore: **a rule earns its place only if
+the misconfiguration sits on a Kagent CR field that no existing control reads.** All
+seven rules below meet that test.
+
+There is no separate shift-left gap either. The worker settings live on the
+`WorkerPool`, and a file scan of a `WorkerPool` manifest already gets `C-0312`,
+`C-0313` and `C-0317` (at both `ate.dev/v1alpha1` and `ate.dev/v1` since
+kubescape/regolibrary#1015).
 
 ### Admission control
 
@@ -108,8 +134,8 @@ list changed shape.
 |---|---|
 | `executeCodeBlocks: true` on `Agent` (its highest-severity control, 9/9) | **The field does not exist anywhere in the CRDs.** Sandboxed execution posture is now expressed via `EgressPolicy.spec.destinations[].origin`, which denies egress by default when unset or empty |
 | An `MCPServer` CRD | **No such CRD.** The live resource is `RemoteMCPServer` (an upstream URL); `ToolServer` was removed in v1.0.x |
-| `Agent` carries pod fields directly | Pod and container configuration is distributed across `Harness` and `SandboxTemplate` |
-| Four pod-security controls | Out of scope per the non-goal above — they duplicate existing workload controls |
+| `Agent` carries pod fields directly | No CR carries pod fields. `Harness` and `SandboxTemplate` set a digest-pinned image (plus `command`/`args` on `Harness`) and `env`; CPU, memory and sandbox class come from the Substrate `WorkerPool` |
+| Four pod-security controls | Out of scope per the non-goal above: the fields they would read don't exist on the v1.0.x CRDs |
 | — | Fields the document predates: `ModelConfig.spec.tokenPassthrough`, `spec.actorJwt`, `spec.allowedNamespaces` (a Gateway-API-style object, not a list), and `EgressPolicy` destinations |
 
 Four of the fifteen proposed controls therefore have no field to check or no
@@ -887,18 +913,19 @@ conflation is not.
 did.** Rejected for now, on the reasoning in the Framework section. Revisit with
 real-cluster evidence.
 
-**Cover pod security on the CRs too, for shift-left signal.** Rejected on the
-duplicate-finding reasoning in the non-goals. A `file`-scope-only variant is the
-better answer if the gap proves painful.
+**Cover pod security on the CRs too, for shift-left signal.** Rejected: the v1.0.x
+CRs have no pod security fields to check (see the non-goal). Image pinning is
+enforced by the CRD schema, and the worker settings are checked on `WorkerPool` by
+`C-0312`, `C-0313` and `C-0317`, in file scans too.
 
 **Implement all fifteen controls from the 2025 document as written.** Not
 possible — four have no field or no resource to match. Re-deriving against the
 shipped schemas is the only honest option.
 
 **Add a control resolving each resource's ServiceAccount and cross-checking its
-real RBAC bindings.** Rejected: `serviceAccountName` lives in the workload/pod
-block and is already checked on rendered workloads, while RBAC objects are scanned
-directly by existing controls.
+real RBAC bindings.** Rejected: no v1.0.x Kagent CR sets a `serviceAccountName`.
+Agents run inside Substrate's worker pods, which existing workload controls already
+scan, and RBAC objects are scanned directly by existing controls.
 
 ## Resolved decisions (#18)
 
@@ -977,3 +1004,8 @@ Recorded so reviewers can see what moved rather than re-reading the whole docume
   unverified TLS connection doesn't score above a plaintext one (`C-0326`, 7.0).
   `C-0325`'s remediation covers `azureAdToken`, and `C-0328`'s says that narrowing
   `allowedNamespaces` doesn't revoke revisions that already compiled.
+- **Pod-security non-goal on v1.0.x:** Kagent v1.0.x runs agents as Substrate Actors
+  in `WorkerPool` worker pods, not in a `Deployment` or `Pod` the controller renders.
+  The non-goal, the drift table and two rejected alternatives now give the v1.0.x
+  reasons (no pod fields on the CRs, schema-enforced digests, worker settings
+  covered by `C-0312`, `C-0313` and `C-0317`). The scope is unchanged.
