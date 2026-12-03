@@ -2,16 +2,16 @@
 
 - **Status:** Draft – discussion
 - **Author:** Khuswant Rajpurohit ([@khuswant18](https://github.com/khuswant18))
-- **Date:** 2026-10-03 (updated 2026-10-27 after review)
+- **Date:** 2026-10-03 (updated 2026-10-27 after review, refreshed against `main` on 2026-12-03)
 - **Scope:** [`node-agent`](https://github.com/kubescape/node-agent), [`storage`](https://github.com/kubescape/storage), [`kubescape`](https://github.com/kubescape/kubescape) CLI, [`regolibrary`](https://github.com/kubescape/regolibrary), [`helm-charts`](https://github.com/kubescape/helm-charts); later [`kubevuln`](https://github.com/kubescape/kubevuln)
 - **Related:**
   - [kubescape/node-agent#987: Scan container images for misplaced secrets](https://github.com/kubescape/node-agent/issues/987) (open)
   - Roadmap: "Scanning for misplaced secrets in container images (Monitoring phase)", [ROADMAP.md](https://github.com/kubescape/project-governance/blob/main/ROADMAP.md)
   - [kubescape/kubevuln#206: Secret detection capability](https://github.com/kubescape/kubevuln/pull/206) (closed)
   - [kubescape/kubevuln#296: Dive and Trufflehog integration](https://github.com/kubescape/kubevuln/pull/296) (closed)
-- **Related work:** [SecurityException CRD design](https://github.com/kubescape/kubevuln/blob/c68de0013294ea8ac46738b906d38feb8820e7c1/docs/security-exception-design.md), [`evidence-of-finding`](./evidence-of-finding.md), [`storage-grpc-fastpath-auth`](./storage-grpc-fastpath-auth.md)
+- **Related work:** [SecurityException CRD design](https://github.com/kubescape/kubevuln/blob/c68de0013294ea8ac46738b906d38feb8820e7c1/docs/security-exception-design.md), [`evidence-of-finding`](./evidence-of-finding.md), [`storage-grpc-fastpath-auth`](./storage-grpc-fastpath-auth.md), [`cbom-and-pqc-readiness`](https://github.com/kubescape/designs-and-proposals/blob/main/proposals/cbom-and-pqc-readiness.md) (see [Related efforts](#related-efforts))
 
-Code links are pinned to the commits they were checked against (node-agent `44c4cb29`, storage `81ccbff2`, k8s-interface `e9b55e6c`, kubescape `6fd7b78d`, regolibrary `e67b7d42`, helm-charts `201914f3`, kubevuln `c68de001`). Things marked **tested** were tried on a real cluster; [Appendix A](#appendix-a-how-the-claims-were-tested) lists how.
+Code links are pinned to the commits they were checked against (node-agent `04a90d55`, storage `6065ecbc`, k8s-interface `9295cfbd`, kubescape `405b580d`, regolibrary `f5680c94`, helm-charts `5ced4bd6`, opa-utils `dccce264`, kubevuln `c68de001`). Things marked **tested** were tried on a real cluster; [Appendix A](#appendix-a-how-the-claims-were-tested) lists how.
 
 ### Changes after the first review (on `5861bce`)
 
@@ -28,6 +28,18 @@ Code links are pinned to the commits they were checked against (node-agent `44c4
 - Added what was promised in review: a stable `findingKey`, counting unique (rule, path) pairs, and an `includeHiddenFindings` control input.
 - A rules-version rescan only happens when the stored rules version is older than the node's own, so an old node-agent can't replace a newer scan during an upgrade.
 - New tests: a delayed old writer after takeover, a rules-version rescan while an old scan is running, and a lost write reply.
+
+### Changes after refreshing against `main` (2026-12-03)
+
+- All code links are repinned to current `main` (commits listed above).
+- node-agent now handles overlay deletion markers itself ([node-agent#1085](https://github.com/kubescape/node-agent/pull/1085)). The walker reuses that code instead of new marker detection ([section 3](#3-reading-the-layers)).
+- Storage has a second, opt-in write path (`genericrest.Store`, all kinds at once with `CUSTOM_REST_ENABLED`). It checks the same `uid` and `resourceVersion` preconditions; the fencing tests now run against both paths ([section 2](#only-the-owner-of-the-reservation-can-write-the-result)).
+- The size limit is measured in the **protobuf** encoding, which is what node-agent sends ([section 6](#staying-under-the-size-limit)).
+- Kubescape drops Pods and ReplicaSets that have an owner before rules run, so the digest lookup has to be in Go (Q10). It follows the same pattern as the component vulnerability controls C-0320 to C-0322 ([section 7](#matching-a-workload-to-its-images-by-digest)).
+- New open question **Q12**: a Rego rule can only fail a resource, so "needs review" needs a Go-side mechanism ([section 7](#showing-needs-review)).
+- The namespace fix covers `includeNamespaces` as well as `excludeNamespaces`.
+- Corrected: Trivy's rules have no `generic-api-key` rule (that is a gitleaks rule). The control ID question now names a free ID.
+- Q1, Q2, Q7/Q8 and Q10 are moved to [Decided](#decided); [Open questions](#open-questions) keeps only what needs a maintainer decision.
 
 ## Summary
 
@@ -155,7 +167,7 @@ flowchart TD
   subgraph KS[Kubescape]
     S6a[Step 6: SecurityException]
     S6b[Step 6: kubescape scan matches<br/>Pod image digests to findings]
-    S6c[Step 6: New control C-03xx:<br/>workload failed]
+    S6c[Step 6: New control C-0331:<br/>workload failed]
   end
   S1 --> S1b --> S1c
   S1c --> S2 --> SB
@@ -200,14 +212,15 @@ These are already in node-agent and were checked in the code:
 
 | What | Where | Used for |
 |---|---|---|
-| Event for every new container | [`ContainerCallback`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/sbom_manager.go#L297) | Trigger |
-| List of the image's layer folders on disk (overlay "lowerdirs", top layer first) | [`getMountedVolumes`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/sbom_manager.go#L254-L294) | Files to scan |
-| Image config: `Env`, `History`, `Labels`, layer IDs | [`getImageStatus`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/sbom_manager.go#L247), parsed in [`NewSource`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/syftutil/source.go#L39) | Config scan |
-| Which layer ID belongs to which folder | [`toLayers`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/syftutil/source.go#L168) | Layer of each finding |
-| "One node per image": create with `status=initializing`, others get `AlreadyExists` | [L437–L460](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/sbom_manager.go#L437-L460) | Reservation |
-| Rescan when the tool version changes | [`shouldRetryAtCurrentVersion`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/sbom_manager.go#L963) | Rescan when rules change |
+| Event for every new container | [`ContainerCallback`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/sbom_manager.go#L399) | Trigger |
+| List of the image's layer folders on disk (overlay "lowerdirs", top layer first) | [`getMountedVolumes`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/sbom_manager.go#L254-L317) | Files to scan |
+| Image config: `Env`, `History`, `Labels`, layer IDs | [`getImageStatus`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/sbom_manager.go#L247), parsed in [`NewSource`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/syftutil/source.go#L39) | Config scan |
+| Which layer ID belongs to which folder | [`toLayers`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/syftutil/source.go#L168) | Layer of each finding |
+| "One node per image": create with `status=initializing`, others get `AlreadyExists` | [L539–L575](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/sbom_manager.go#L539-L575) | Reservation |
+| Rescan when the tool version changes | [`shouldRetryAtCurrentVersion`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/sbom_manager.go#L1065) | Rescan when rules change |
+| Overlay deletion markers: deleted files (char device `0/0`) and hidden folders (`trusted.overlay.opaque` / `user.overlay.opaque`), added in [node-agent#1085](https://github.com/kubescape/node-agent/pull/1085) | [`scanLayerMarkers`, `hides`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/syftutil/layer_markers.go#L37-L101), [`layer_markers_linux.go`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/syftutil/layer_markers_linux.go) | Visible or hidden for each file |
 
-What we **cannot** reuse: the SBOM's file view ([`NodeResolver.FilesByPath`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/syftutil/resolver.go#L62-L79)) keeps only the top copy of each file, so deleted and overwritten files never show up. That's why the scanner has its own walker.
+What we **cannot** reuse: the SBOM's file view ([`NodeResolver.FilesByPath`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/syftutil/resolver.go#L118-L139)) returns only the copy of each file that is visible at runtime, so deleted and overwritten files never show up. That's why the scanner has its own walker over every layer. The walker reuses the marker code above; it is unexported today, so the first node-agent PR moves it to a shared package without changing the SBOM's behaviour. The layer folders also come from `getMountedVolumes`, which now resolves relative, idmapped (CRI-O) and symlinked lowerdirs; the scanner uses its output and does not copy that logic.
 
 ## Design details
 
@@ -220,7 +233,7 @@ What we **cannot** reuse: the SBOM's file view ([`NodeResolver.FilesByPath`](htt
 | Object name | Same as the SBOM (`ImageInfoToSlug`), so the two objects pair by name |
 | One node per image | Create with `status=initializing`; skip on `AlreadyExists`, except in the [takeover cases](#taking-over-a-not-scanned-result) |
 | Rescan | When the stored `kubescape.io/secret-rules-version` is older than the node's own, or when a capable node takes over a `not-scanned` or stale result. Only the current owner of the reservation can write the result ([details](#only-the-owner-of-the-reservation-can-write-the-result)) |
-| Object status (`kubescape.io/status`) | `initializing` while the scan runs, `ready` when the result is written. We don't use `too-large`, because storage stops accepting updates to an object in that state ([comment](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/sbom_manager.go#L450-L457)) |
+| Object status (`kubescape.io/status`) | `initializing` while the scan runs, `ready` when the result is written. We don't use `too-large`, because storage stops accepting updates to an object in that state ([comment](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/sbom_manager.go#L552-L559)) |
 
 There are two separate fields:
 - The **object status** (`kubescape.io/status`) says whether node-agent has finished writing the object. It works the same way as for SBOMs.
@@ -236,7 +249,7 @@ For example, an image on a node without overlay layers has object status `ready`
 
 | Situation | What we save | Why |
 |---|---|---|
-| No overlay layers on the node | `not-scanned`, reason `no-overlay` | node-agent falls back to the live filesystem ([L271–L276](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/sbommanager/v1/sbom_manager.go#L271-L276)), which includes mounted Kubernetes Secrets |
+| No overlay layers on the node | `not-scanned`, reason `no-overlay` | node-agent falls back to the live filesystem ([L271–L276](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/sbom_manager.go#L271-L276)), which includes mounted Kubernetes Secrets |
 | Number of layer folders ≠ number of layer IDs | `incomplete`, reason `layer-mismatch` | We can't say which layer a file came from |
 | Time or size budget used up | `incomplete`, reason `budget-exceeded`, with what we found so far | A half-done scan must never look clean |
 | Findings don't fit in the object | `incomplete`, reason `findings-truncated`, `truncated: true` | See [Staying under the size limit](#staying-under-the-size-limit) |
@@ -283,17 +296,19 @@ So every reservation has an owner, and only the owner can write:
 | Owner is its own token, status `initializing` | Something else changed the object, but the node still owns it | Keep the new `resourceVersion` and retry the write |
 | Object is gone, or has a different `uid` | Cleanup deleted it (the image stopped running), and maybe another node created it again | Drop the result |
 
-Why it has to be exactly this. Each point below was checked with a test against storage `81ccbff2`: the real `genericregistry.Store` and file/SQLite backend, using `SBOMSyft` as a stand-in for the new kind. For the patch cases, the test copies the apiserver's merge-patch step.
+Why it has to be exactly this. Each point below was checked with a test against storage `81ccbff2`: the real `genericregistry.Store` and file/SQLite backend, using `SBOMSyft` as a stand-in for the new kind. For the patch cases, the test copies the apiserver's merge-patch step. The code was read again at `6065ecbc` and these paths have not changed.
+
+Storage now also has a hand-written `genericrest.Store`, opt-in per kind or for all kinds with `CUSTOM_REST_ENABLED` ([docs](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/docs/features/generic-rest-storage-phase4.md)). Its `Update` takes the same `uid` and `resourceVersion` preconditions from the request and checks them against the stored object ([store.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/genericrest/store.go#L533-L545), [L645](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/genericrest/store.go#L645)). Neither path has a test today for a PUT with an old `uid` after delete and re-create, so the storage PR adds the fencing tests below for **both** paths.
 
 | Write | Result |
 |---|---|
 | PUT with an old `resourceVersion` | `Conflict`. Already covered upstream by `TestDifferential_UpdateResourceVersion` |
-| Merge patch with no `resourceVersion` (what node-agent's [`PatchSBOMAnnotations`](https://github.com/kubescape/node-agent/blob/44c4cb2951d5de2ce09231920d9b21c61329eaca/pkg/storage/v1/storage.go#L108-L118) sends) | **Applied.** Not fenced |
+| Merge patch with no `resourceVersion` (what node-agent's [`PatchSBOMAnnotations`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/storage/v1/storage.go#L113-L123) sends) | **Applied.** Not fenced |
 | Merge patch with an old `resourceVersion` | `Conflict` |
 | PUT with an old `resourceVersion` but **no `uid`**, after the object was deleted and created again | **Applied.** `resourceVersion` is a counter per object that restarts at 1, so an old value can match the new object |
 | PUT with an old `resourceVersion` and the old `uid`, after delete and re-create | `Conflict` (the UID precondition fails) |
 | Merge patch with an old `resourceVersion` and the old `uid`, after delete and re-create | Rejected, but as `Invalid` ("uid is immutable"), not `Conflict` |
-| PUT with an old `resourceVersion` to an object whose status is `too-large` | Returns **success** but writes nothing. Storage skips every check for `too-large` objects ([storage.go](https://github.com/kubescape/storage/blob/81ccbff2841c84010f50aa02bacb765e6e17eac9/pkg/registry/file/storage.go#L1937-L1944), and the same in [singlewriter.go](https://github.com/kubescape/storage/blob/81ccbff2841c84010f50aa02bacb765e6e17eac9/pkg/registry/file/singlewriter.go#L1079)) |
+| PUT with an old `resourceVersion` to an object whose status is `too-large` | Returns **success** but writes nothing. Storage skips every check for `too-large` objects ([storage.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/storage.go#L2160-L2167), and the same in [singlewriter.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/singlewriter.go#L1143-L1149)) |
 
 So the rules are:
 
@@ -345,6 +360,8 @@ go through layers from top to bottom:
       scan the file, record visible or hidden
 ```
 
+node-agent already reads these markers for the SBOM ([`layer_markers.go`](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/sbommanager/v1/syftutil/layer_markers.go)); the walker uses the same code (see [What we reuse](#what-we-reuse-from-node-agent-today)).
+
 Only normal files are scanned. Links are not followed, so the walker never leaves the layer folder.
 
 ### 4. Finding secrets
@@ -356,7 +373,7 @@ file → skip if too big or binary → keyword check → regex → allowlist →
 1. **Skip** files over 10 MiB and binary files (a zero byte in the first 8 KiB).
 2. **Keyword check:** each rule has keywords (for example `ghp_`, `AKIA`, `PRIVATE KEY`). One fast pass checks all keywords at once. Only rules whose keyword appears go on to the regex step.
 3. **Regex** for those rules only.
-4. **Allowlist:** drop matches in known safe places (test folders, docs, Go and Python standard libraries) and known example values like `AKIAIOSFODNN7EXAMPLE`.
+4. **Allowlist:** drop matches in known safe places (test folders, docs, Go and Python standard libraries) and known example values like `AKIAIOSFODNN7EXAMPLE`. Trivy's path rules are written without a leading `/`, so the image path is matched without it. Some of them are broad (`tests` and `examples` match anywhere in a path), which can hide a real secret in, for example, `/app/examples/.env`; `extraAllowPaths` only adds paths, and the docs list these known gaps.
 
 The keyword check matters. Measured with the #206 rules:
 
@@ -368,7 +385,7 @@ The keyword check matters. Measured with the #206 rules:
 
 Reading the files takes under 0.6 s; nearly all the time is spent in regex. Every hit on these public images was a false alarm (test keys, docs) or intentional (Debian's `ssl-cert-snakeoil.key`). That's why the allowlist is part of the first version.
 
-**Rules:** we propose using Trivy's built-in rules and allowlist as data (Apache-2.0, with credit). The #206 rules were already a subset of Trivy's. The noisy `generic-api-key` rule stays off; with gitleaks' defaults it caused 57 of 61 hits on one image.
+**Rules:** we propose using Trivy's built-in rules and allowlist as data (Apache-2.0, with credit): 106 rules and 12 path allow rules in [`builtin-rules.go`](https://github.com/aquasecurity/trivy/blob/main/pkg/fanal/secret/builtin-rules.go) and [`builtin-allow-rules.go`](https://github.com/aquasecurity/trivy/blob/main/pkg/fanal/secret/builtin-allow-rules.go). The #206 rules were already a subset of Trivy's. Trivy's set has no generic entropy rule, and we keep it that way: gitleaks' `generic-api-key` rule caused 57 of 61 hits on one image. Rules for values that are public by design (publishable keys, client IDs) are dropped or set to `Low`. Test data builds fake secrets at runtime, so no realistic token is committed to a repository (push protection would block it).
 
 The detector doesn't care where files come from. It takes a list of files with their path, layer and visible/hidden flag. node-agent gives it overlay folders. Later, kubevuln and the CLI can give it layers from a registry image without changing the detector.
 
@@ -456,23 +473,24 @@ spec:
 Storage details:
 
 - **Size:** limited in bytes, not only by number of findings. See [Staying under the size limit](#staying-under-the-size-limit).
-- **Cleanup:** same rule as SBOMs ([`deleteByImageId`](https://github.com/kubescape/storage/blob/81ccbff2841c84010f50aa02bacb765e6e17eac9/pkg/registry/file/cleanup.go#L407)). The `kubescape.io/image-id` annotation must always be set, or cleanup deletes the object.
+- **Cleanup:** same rule as SBOMs ([`deleteByImageId`](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/cleanup.go#L870)). The `kubescape.io/image-id` annotation must always be set, or cleanup deletes the object.
 - **One finding per (rule, path, layer, line).** A secret repeated in three layers gives three findings. Each layer is a separate copy that someone can extract, and the fix depends on which layer it's in.
 - **Two IDs per finding, neither made from the secret:**
   - `fingerprint = SHA-256(ruleID + path + layer + line)` identifies one exact occurrence in one image. It changes when the layer or the line changes.
   - `findingKey = SHA-256(ruleID + path)` stays the same when the image is rebuilt. It is used for counting and for exceptions.
 - **Counting unique (rule, path) pairs.** The summary counts and the control count each `findingKey` once, not once per layer or line, so a secret copied into three layers is one secret. A pair counts as **visible** if at least one of its copies is visible at runtime, otherwise as **hidden**. Findings from the image config count as visible. Trade-off: two different secrets of the same type in the same file count as one. `findingsTotal` and `findingsStored` count list entries (occurrences), not pairs.
-- **One object per image ID.** The name comes from [`ImageInfoToSlug`](https://github.com/kubescape/k8s-interface/blob/e9b55e6c1199cee6ab1dea756e1fdc29b04d8515/names/slugs.go#L180-L196), which adds the last 6 characters of the image ID to the tag, so two digests of `app:stable` get two separate objects. Kubescape matches on the `kubescape.io/image-digest` annotation, not on the name.
+- **One object per image ID.** The name comes from [`ImageInfoToSlug`](https://github.com/kubescape/k8s-interface/blob/9295cfbdc75976041fff361c04a0c981d1f7e74d/names/slugs.go#L180-L196), which adds the last 6 characters of the image ID to the tag, so two digests of `app:stable` get two separate objects. Kubescape matches on the `kubescape.io/image-digest` annotation, not on the name.
+- **Annotation keys** (`kubescape.io/image-digest`, `kubescape.io/secret-*`, `kubescape.io/secrets-*`) are defined as constants in the storage API package. node-agent writes them and Kubescape reads them, and both already import storage, so no k8s-interface change is needed. Existing keys such as `kubescape.io/image-id` and `kubescape.io/status` keep coming from k8s-interface.
 
 #### Staying under the size limit
 
-New object types get `maxObjectSize` 400,000 bytes by default ([config](https://github.com/kubescape/storage/blob/81ccbff2841c84010f50aa02bacb765e6e17eac9/pkg/config/config.go#L208)). Storage rejects any request whose body is larger with HTTP 413 ([QueueHandler](https://github.com/kubescape/storage/blob/81ccbff2841c84010f50aa02bacb765e6e17eac9/pkg/queuemanager/manager.go#L143-L149)). Limiting the number of findings doesn't keep us under that: 1,000 findings with 1 KiB paths add up to more than 1 MB from the paths alone.
+New object types get `maxObjectSize` 400,000 bytes by default ([config](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/config/config.go#L241)). Storage rejects any request whose body is larger with HTTP 413 ([QueueHandler](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/queuemanager/manager.go#L201-L207)). Limiting the number of findings doesn't keep us under that: 1,000 findings with 1 KiB paths add up to more than 1 MB from the paths alone.
 
 So node-agent limits the object in bytes as well as by count:
 
 1. Count every finding first. The summary (annotations and `spec.scan`) always shows the full counts, even when some findings are not stored.
 2. Sort the findings by severity, highest first, then by path and layer, so the same image always keeps the same findings.
-3. Build the object without findings, encoded the same way the client sends it to storage. That gives the base size.
+3. Build the object without findings and encode it the way the client sends it to storage. node-agent's storage client uses **protobuf** ([storage.go](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/storage/v1/storage.go#L56-L57)), so the size is the protobuf size, not the JSON size. That gives the base size.
 4. Add findings in that order while the encoded size stays at or under `maxObjectBytes` and the number stays at or under `maxFindings`. `maxObjectBytes` defaults to 360,000, which keeps 40,000 of the 400,000 bytes free for request overhead. It must be set below the storage `maxObjectSize` for this kind.
 5. If any finding was left out, set `truncated: true` and `findingsStored` lower than `findingsTotal`. A `complete` scan result becomes `incomplete` with reason `findings-truncated`.
 
@@ -493,10 +511,10 @@ The new control is **separate from C-0012**, because C-0012 also runs on plain Y
 
 We tested how Kubescape can read objects from storage. What we found:
 
-1. **A normal list returns only names, labels and annotations, not the findings.** The full object comes back only with the special option `resourceVersion=fullSpec` ([storage code](https://github.com/kubescape/storage/blob/81ccbff2841c84010f50aa02bacb765e6e17eac9/pkg/registry/file/storage.go#L1683)). Tested: 0 CVEs in a normal list, 653 with `fullSpec`.
+1. **A normal list returns only names, labels and annotations, not the findings.** The full object comes back only with the special option `resourceVersion=fullSpec` ([storage code](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/storage.go#L1843)). Tested: 0 CVEs in a normal list, 653 with `fullSpec`.
 2. **A Rego rule can already read storage objects, but only their annotations.** We wrote a test rule that joins a Deployment's image with an SBOM's `kubescape.io/image-tag` annotation. It failed `Deployment/nginx` with no Kubescape code change.
 3. **Rules see Deployments, not their Pods.** On its own, a rule can only match by image name and tag. That isn't safe (see [Matching by digest](#matching-a-workload-to-its-images-by-digest)), so Kubescape has to add the Pods' image digests.
-4. **In the cluster, it silently passes.** The in-cluster scanner skips the `kubescape` namespace ([`excludeNamespaces`](https://github.com/kubescape/helm-charts/blob/201914f32051a53bdcae2aa181b617b911844cb9/charts/kubescape-operator/values.yaml#L54)), and all storage objects live there. With that setting, the same test rule passed nginx without any error.
+4. **In the cluster, it silently passes.** The in-cluster scanner skips the `kubescape` namespace ([`excludeNamespaces`](https://github.com/kubescape/helm-charts/blob/5ced4bd66bd09784b477c97a16fb1f709e69f11d/charts/kubescape-operator/values.yaml#L61)), and all storage objects live there. With that setting, the same test rule passed nginx without any error. `includeNamespaces` has the same effect: the chart passes one or the other to the scanner ([deployment.yaml](https://github.com/kubescape/helm-charts/blob/5ced4bd66bd09784b477c97a16fb1f709e69f11d/charts/kubescape-operator/templates/kubescape/deployment.yaml#L223-L228)), and both [`ExcludeSelector`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/resourcehandler/fieldselector.go#L93) and [`IncludeSelector`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/resourcehandler/fieldselector.go#L142) drop the `kubescape` namespace. The fix reads the `spdx.softwarecomposition.kubescape.io` kinds from the install namespace whatever the namespace filter is.
 5. **The in-cluster scanner can't read storage objects at all** (no RBAC permission).
 6. **The old image-data input `ImageVulnerabilities` is not used.** C-0083 and C-0085 depend on it and return "irrelevant" even when an image has critical CVEs.
 
@@ -522,7 +540,9 @@ So Kubescape matches by the digest each Pod actually runs:
 3. node-agent writes the same digest part to the `kubescape.io/image-digest` annotation.
 4. The rule gets each workload's list of digests and looks up the result for each one.
 
-This needs Pods and their owners in Kubescape's input, not only the Deployment. Q10 asks whether the lookup should happen in Go before the rules run, or in Rego. Either way the rule only reads annotations. It doesn't need the full object (option A).
+The lookup runs in Go, before the rules (Q10, [decided](#decided)). Rego can't do it: Kubescape skips every Pod and ReplicaSet that has an owner when it collects resources ([k8sresources.go](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/resourcehandler/k8sresources.go#L1589-L1601)), so a rule never sees the Pods of a Deployment. Kubescape's ClusterRole can already `get` and `list` Pods, ReplicaSets, Jobs and CronJobs, so the lookup needs no new permission for them.
+
+This follows the pattern of the component vulnerability controls (C-0320 to C-0322): Go code builds one object per workload, only when a selected control needs it, and registers its kind so rules can match it ([`componentvulns`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/resourcehandler/componentvulns.go), [`MapResourceToApiGroupVuln`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/resourcehandler/k8sresourcesutils.go#L51-L57)). For this control, the object carries the workload's digests and the result for each one. The rule only reads it, so it doesn't need the full `ImageSecretScan` (option A).
 
 #### Reporting contract
 
@@ -547,9 +567,17 @@ The result for **a workload** comes from all the digests of its running Pods:
 | Anything else: a Pod without an `imageID`, an `imageID` with no digest part, or any digest needing review | **needs review** |
 | The workload has no running Pods | not checked (nothing is running) |
 
-"Needs review" is never shown as passed. The CLI scanning YAML files has no Pods, so the control doesn't apply there.
+"Needs review" is never shown as passed. The CLI scanning YAML files has no Pods, so the control doesn't apply there. If Kubescape can't list the new kind (no RBAC permission, or storage unavailable), every workload needs review.
 
-The control: `C-03xx` (the latest is C-0318), "Secrets in container image", category `Secrets`. "Findings at or above the threshold" means unique (rule, path) pairs, counted as in [section 6](#6-the-saved-result). It has two inputs:
+#### Showing needs review
+
+A Rego rule can only fail a resource. Every input resource that the rule doesn't fail is recorded as **passed** ([processorhandler.go](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/opaprocessor/processorhandler.go#L2005-L2042)). So the rule alone can't keep a workload without complete evidence from passing.
+
+Only Go code marks a single resource as skipped today: for rule errors ([`markResourcesSkipped`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/opaprocessor/processorhandler.go#L2132-L2160)) and for CEL rules that can't decide ([`seedCELSkips`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/opaprocessor/processorhandler.go#L2650)). opa-utils already has the sub-status `requires review` ([statuses.go](https://github.com/kubescape/opa-utils/blob/dccce264f0f3bed29d60b65eda2c9f3914bf47e9/reporthandling/apis/statuses.go#L15)).
+
+**Proposal (Q12):** the Go lookup above already knows which workloads have no complete evidence. For this control, it records them as `skipped` with sub-status `requires review`, the same way `seedCELSkips` does, and the rule only fails workloads. A failed result is never downgraded to skipped. The other option is a new field in the rule's output (for example `reviewRequired: true`) that the processor turns into `skipped`; that changes the output contract for every rule, so we don't propose it.
+
+The control: `C-0331` if maintainers reserve it (Q9; C-0319 to C-0322 are merged and C-0323 to C-0330 are claimed by the Kagent proposals), "Secrets in container image", category `Secrets`. "Findings at or above the threshold" means unique (rule, path) pairs, counted as in [section 6](#6-the-saved-result). It has two inputs:
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -582,7 +610,7 @@ An entry matches on `ruleID` + `path`, which is the `findingKey`, so it keeps wo
 
 This needs:
 - a new `secrets` field. **Tested:** today the cluster rejects it with `unknown field "spec.secrets"`.
-- the CRD rule changed so `secrets` alone is allowed ([CRD](https://github.com/kubescape/helm-charts/blob/201914f32051a53bdcae2aa181b617b911844cb9/charts/kubescape-operator/crds/security-exception.crd.yaml#L25-L28)).
+- the CRD rule changed so `secrets` alone is allowed ([CRD](https://github.com/kubescape/helm-charts/blob/5ced4bd66bd09784b477c97a16fb1f709e69f11d/charts/kubescape-operator/crds/security-exception.crd.yaml#L25-L28)).
 - `match.images`, which today applies only to vulnerabilities, extended to secrets.
 
 Exceptions only work when `capabilities.riskAcceptance` is enabled (off by default).
@@ -629,6 +657,8 @@ RBAC changes:
 | node-agent | create, get, update on the new object (no `patch`; see section 2) |
 | kubescape | get, list on the new object |
 
+The synchronizer is not changed: `ImageSecretScan` objects are not sent outside the cluster in this version.
+
 ## Metrics
 
 | Metric | Labels |
@@ -666,6 +696,11 @@ RBAC changes:
 | Long paths | 1,000 findings with paths of about 1 KiB: the stored findings fit under `maxObjectBytes`, `truncated: true`, scan `incomplete`, storage accepts the write, and the annotation counts match `findingsTotal` |
 | Byte boundary | An object exactly at `maxObjectBytes` keeps every finding; one byte more leaves out the last finding |
 | Write failures | A 413 leads to a summary-only write. Storage errors are retried, then a summary-only write. If storage stays down, the object stays `initializing` and is taken over later |
+| Both storage paths (storage PR) | The storage fencing tests above pass with the default `genericregistry.Store` and with `CUSTOM_REST_ENABLED` |
+| Protobuf size | The byte limit is checked against the protobuf body the client sends, not JSON |
+| Namespace filters (Kubescape) | With the chart's default `excludeNamespaces`, and with `includeNamespaces` set to an app namespace, the control still reads the results from the `kubescape` namespace |
+| Needs review (Kubescape) | A workload with no result, an `initializing` result or an `incomplete` result is `skipped` with `requires review`, never passed. A failed workload stays failed. If listing the new kind returns 403, every workload needs review |
+| Owned Pods (Kubescape) | A Deployment, a StatefulSet, a DaemonSet and a CronJob each get the digests of their own running Pods, including init containers |
 
 ## Rollout
 
@@ -674,15 +709,22 @@ The feature is off by default until the control and the false-alarm check are st
 | # | Repo | What | Needs |
 |---|---|---|---|
 | 1 | designs-and-proposals | This proposal | — |
-| 2 | node-agent | `secretscan` module: walker, detector, config scan, rules, tests | — |
-| 3 | storage | New object type, cleanup, fencing tests (PUT with `resourceVersion` + `uid`) | 1 |
-| 4 | node-agent | `SecretScanManager`, takeover, byte limit, config, metrics, component test | 2, 3 |
-| 5 | helm-charts | Capability, config, RBAC, storage size | 3, 4 |
-| 6 | kubescape | Pod digest lookup, reporting contract, namespace fix, RBAC (option B) | 3 |
-| 7 | regolibrary | New control and rule | 6 |
-| 8 | node-agent | Sidecar support, base-layer skip, per-layer cache | 4 |
-| 9 | kubevuln, helm-charts, kubescape | `secrets` in SecurityException | 7 |
-| 10 | docs | User docs | 7 |
+| 2 | node-agent | Move the overlay marker code (#1085) and the layer and image-status lookup to a shared package. No behaviour change | — |
+| 3 | node-agent | `secretscan` rules: Trivy rule data, keyword check, regex, allowlist, line numbers, tests | — |
+| 4 | node-agent | `secretscan` walker (visible or hidden), image config scan, limits, `fingerprint` and `findingKey`, counting | 2, 3 |
+| 5 | storage | New object type, generated code (including protobuf), cleanup, fencing tests on both storage paths | 1 (Q3) |
+| 6 | node-agent | Config, storage client without `Patch`, metrics | 5 released |
+| 7 | node-agent | `SecretScanManager`: reservation, takeover, owner token, byte limit, write recovery | 4, 6 |
+| 8 | node-agent | Component test, including the no-secret-values test | 7 |
+| 9 | helm-charts | Capability, config, RBAC, storage queue | 7 released |
+| 10 | kubescape | Read Kubescape storage kinds whatever the namespace filter | — |
+| 11 | kubescape | Pod digest lookup in Go, reporting contract, needs review (Q12) | 5 released, 10 |
+| 12 | regolibrary | New control and rule | 11 (Q9) |
+| 13 | docs | User docs | 12 |
+| 14 | node-agent | Sidecar support, base-layer skip, per-layer cache | 7 |
+| 15 | kubevuln, helm-charts, kubescape | `secrets` in SecurityException | 12 |
+
+PRs 2–4, 5 and 10 can be worked on at the same time. node-agent and Kubescape import the generated client and the annotation constants from the storage Go module, so PRs 6 and 11 wait for a storage release with PR 5. The fix for the cleanup bug in Q2 is a separate storage PR and doesn't block any of these.
 
 Each PR stays under about 1,000 lines (not counting generated code and test data) and includes its tests.
 
@@ -694,27 +736,45 @@ Later: check whether the container really reads the file (using `ContainerProfil
 |---|---|
 | Scan in kubevuln | Needs a second image pull and registry credentials. node-agent already has the files. |
 | Put findings in the SBOM | Different update cycle and error handling. Syft's own maintainers say secrets are out of scope for SBOMs ([syft#1954](https://github.com/anchore/syft/issues/1954)). |
-| Use the SBOM's file view | Only sees the top copy of each file, so it misses deleted and overwritten ones. |
+| Use the SBOM's file view | Only sees the copy of each file that is visible at runtime, so it misses deleted and overwritten ones. |
 | TruffleHog | AGPL license. |
 | gitleaks library | Adds a WebAssembly regex dependency; its default rules are tuned for git repos and are noisy on images. |
 | Extend C-0012 | C-0012 also runs on plain YAML files, where there are no images. |
 | Scan the live filesystem on non-overlay nodes | It includes mounted Kubernetes Secrets and would report them as image leaks. |
+| Match Pods to workloads in Rego | Kubescape drops Pods and ReplicaSets that have an owner before rules run, so the rule would never see them ([section 7](#matching-a-workload-to-its-images-by-digest)). |
+
+## Related efforts
+
+| Effort | How it relates |
+|---|---|
+| [CBOM and post-quantum readiness](https://github.com/kubescape/designs-and-proposals/blob/main/proposals/cbom-and-pqc-readiness.md) | Its phase 2 parses certificates and private keys from the image filesystem in kubevuln and stores a `CryptoBOM`. It is an inventory of crypto assets; this proposal reports credentials that leaked into an image. A private key can show up in both, for different reasons. They are complementary and neither replaces the other |
+| Kubescape MCP tool `detect_secret_exposure` ([kubescape#4099](https://github.com/kubescape/kubescape/pull/4099), [kubescape#5905](https://github.com/kubescape/kubescape/pull/5905)) | Looks for credentials in workload env and ConfigMaps, with its own gitleaks-style rule list and keyword check. It is a second possible user of the shared detector (Q4), so the rule format should work for both |
+
+## Decided
+
+Q4, Q5 and Q6 were agreed in review. Q11 was checked against the storage code. The others had a proposed answer and no objection so far; they are listed here so they can still be challenged.
+
+| # | Question | Decision |
+|---|---|---|
+| **Q1** | How should Kubescape read the findings: option B (annotations) or option A (full object, file paths)? | B first, A later when file paths are wanted in the report. Both match by the digest the Pods run. `ImageVulnerabilities` is not used: nothing fills it on current `main`, so it is not an option |
+| **Q2** | Images without a registry digest: the Pod shows `sha256:abc…`, node-agent saves `docker.io/library/app@sha256:abc…`, and storage cleanup compares them as text and deletes the SBOM and CVE report of a running image. **Tested.** | Still a bug on `main` ([discovery.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/discovery.go#L263), [cleanup.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/cleanup.go#L870-L877)), and not reported yet. It gets its own storage issue and fix (compare the digest part on both sides, for every kind). The new object uses the same cleanup, so it gets the fix too and doesn't wait for it. Until then these images show as needs review, not passed |
+| **Q4** | Where should the shared detector live? | `node-agent/pkg/secretscan`; its own repo when a second user (kubevuln, or the MCP tool) needs it |
+| **Q5** | Can we use Trivy's rules as data (Apache-2.0)? | Yes, a chosen subset with credit. No generic entropy rule |
+| **Q6** | `secrets` in SecurityException? | Later PR, behind `riskAcceptance` |
+| **Q7** | Scan all layers, or skip the base image by default? | All layers with the allowlist; skipping the base image is an option |
+| **Q8** | Separate worker, 5 min / 512 MiB / 1,000 findings per image, off by default? | Yes. These are configuration values and can be changed later |
+| **Q10** | Match Pod digests to workloads in Go or in Rego? | Go. Rego never sees Pods that have an owner ([section 7](#matching-a-workload-to-its-images-by-digest)). Same pattern as C-0320 to C-0322 |
+| **Q11** | Does storage reject an old writer? | For PUT with `resourceVersion` + `uid`, yes. Tested at storage `81ccbff2` with the real backend, and read again at `6065ecbc`, including the opt-in `genericrest.Store` (section 2). A merge patch without `resourceVersion`, or a PUT without `uid` after delete and re-create, is **not** rejected, so node-agent uses neither. The storage PR tests this on both storage paths through the clientset |
 
 ## Open questions
 
+These need a maintainer decision.
+
 | # | Question | Our proposal |
 |---|---|---|
-| **Q1** | How should Kubescape read the findings: option B (annotations, small change) or option A (full object, file paths)? Is `ImageVulnerabilities` still used anywhere? | B first, A later. Both match by the digest the Pods run |
-| **Q2** | For images without a registry digest (built locally, `kind load`, air-gapped), the Pod shows `sha256:abc…` but node-agent saves `docker.io/library/app@sha256:abc…`. Storage cleanup compares the two as text, finds no match, and deletes the SBOM and CVE report while the Pod is still running. **Tested.** This is a bug today, separate from this proposal. Is it already known? Should our new object wait for the fix? | I'll open a separate issue for it. Our object uses the same cleanup, so it gets the fix too, and doesn't need to wait. Until then, these images show as needs review, not passed |
-| **Q3** | Is a new object type in Kubescape storage OK? What name? | Yes, `ImageSecretScan` |
-| **Q4** | Where should the shared detector live? | Start in `node-agent/pkg/secretscan`; move to its own repo when kubevuln uses it |
-| **Q5** | Can we use Trivy's rules as data (Apache-2.0)? | Yes, a chosen subset; `generic-api-key` off |
-| **Q6** | Add `secrets` to SecurityException later, behind `riskAcceptance`? | Yes, in a later PR |
-| **Q7** | Scan all layers, or skip the base image by default? | All layers with the allowlist; skipping is an option |
-| **Q8** | Limits and default: separate worker, 5 min / 512 MiB / 1,000 findings per image, off by default? | Yes |
-| **Q9** | Which control ID should we use? | The next one after C-0318 |
-| **Q10** | Where should Kubescape match Pod digests to workloads: in Go before the rules run, or in Rego with Pods and their owners as rule input? | In Go, so every rule that needs image results can reuse it |
-| **Q11** | Does storage reject an old writer, so that only one node can take over a result? | For PUT with `resourceVersion` + `uid`, yes. Checked at storage `81ccbff2` with the real backend (section 2). A merge patch without `resourceVersion`, or a PUT without `uid` after delete and re-create, is **not** rejected, so node-agent uses neither. The storage PR keeps a test for this through the clientset |
+| **Q3** | Is a new object type in Kubescape storage OK? What name? | Yes, `ImageSecretScan` (plural `imagesecretscans`) in `spdx.softwarecomposition.kubescape.io/v1beta1` |
+| **Q9** | Which control ID should we use? | C-0331. C-0319 to C-0322 are merged and C-0323 to C-0330 are claimed by the Kagent proposals; C-0331 is not used anywhere we could find. Can it be reserved? |
+| **Q12** | How should a workload without complete evidence show as needs review, given that a Rego rule can only fail a resource? | The Go lookup records it as `skipped` with sub-status `requires review` for this control, like `seedCELSkips` does for CEL rules ([section 7](#showing-needs-review)) |
 
 ## Appendix A: how the claims were tested
 
@@ -731,3 +791,4 @@ Setup: Colima, k3s v1.35.0, containerd 2.3.1; Kubescape chart 1.40.4, node-agent
 | Permissions | `kubectl auth can-i` as each service account | kubescape can't read storage objects; no one can read SecurityExceptions while `riskAcceptance` is off |
 | `secrets` field rejected | `kubectl apply --dry-run=server` | `unknown field "spec.secrets"` |
 | Cleanup deletes running images' SBOMs | Storage logs; Pod `imageID` vs saved annotation | SBOM and CVE report deleted at the 6-hour cleanup while the Pod was running |
+| Claims still hold on current `main` (2026-12-03) | Read the code at the commits listed at the top: node-agent, storage (both write paths), Kubescape resource collection and rule processing, regolibrary control IDs, Helm chart RBAC and values. Not run again on a cluster | Line numbers updated; differences are listed in "Changes after refreshing against `main`" |
