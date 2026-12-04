@@ -49,6 +49,12 @@ Code links are pinned to the commits they were checked against (node-agent `04a9
 - The workload result now states its precedence: failed, then needs review, then passed. A skip never overrides a failure ([reporting contract](#reporting-contract), [needs review](#showing-needs-review)).
 - New tests for workloads that run more than one image, where one image has a finding and another has no complete evidence.
 
+### Changes after the third review (2026-12-04)
+
+- The digest lookup also reads `status.ephemeralContainerStatuses[]`. A running ephemeral container's image counts like any other: a finding fails the workload, missing evidence needs review ([matching by digest](#matching-a-workload-to-its-images-by-digest)).
+- "No running Pods" is now the first row of the workload result, so a Deployment scaled to zero is not checked instead of being evaluated against the pass condition.
+- New tests for ephemeral containers and for workloads with no running Pods.
+
 ## Summary
 
 - Container images often contain passwords, tokens and keys by mistake. Kubescape does not find them today.
@@ -543,7 +549,7 @@ Matching by name and tag is not safe. Two workloads can both use `app:stable` bu
 
 So Kubescape matches by the digest each Pod actually runs:
 
-1. For each workload, Kubescape finds its running Pods through owner references (Pod → ReplicaSet → Deployment, Pod → Job → CronJob, Pod → StatefulSet, and so on). It reads `imageID` from `status.containerStatuses[]` and `status.initContainerStatuses[]`.
+1. For each workload, Kubescape finds its running Pods through owner references (Pod → ReplicaSet → Deployment, Pod → Job → CronJob, Pod → StatefulSet, and so on). It reads `imageID` from `status.containerStatuses[]`, `status.initContainerStatuses[]` and `status.ephemeralContainerStatuses[]`. An ephemeral container (for example one added with `kubectl debug`) counts while its state is `running`; once it has terminated it can't run again, so it no longer counts. node-agent already records image IDs for ephemeral containers ([shared_container_data.go](https://github.com/kubescape/node-agent/blob/04a90d551dd6b0ea1f30537c19bf1d31622e05c2/pkg/objectcache/shared_container_data.go#L297)), so their images are scanned like any other, and storage cleanup already treats their images as running ([discovery.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/discovery.go#L261-L264)).
 2. It keeps only the digest part (`sha256:…`). The Pod may report `docker.io/library/app@sha256:abc…` or just `sha256:abc…` (images without a registry digest, see Q2), so only the digest part is compared.
 3. node-agent writes the same digest part to the `kubescape.io/image-digest` annotation.
 4. The rule gets each workload's list of digests and looks up the result for each one.
@@ -566,14 +572,14 @@ The result for **one digest** comes from the objects whose `kubescape.io/image-d
 
 If more than one object has the same digest (the same image under two tags), they describe the same bytes. Take the first result that applies in this order: failed, then clean, then needs review. So one `complete` scan is enough to make the digest clean.
 
-The result for **a workload** comes from all the digests of its running Pods (every container and init container in every running Pod). The rows are checked in order, and the first one that applies wins:
+The result for **a workload** comes from the digests of every image it runs: every container and init container of every running Pod, and every running ephemeral container (step 1 above). The rows are checked in order, and the first one that applies wins:
 
 | Situation | Workload result |
 |---|---|
+| The workload has no running Pods (for example a Deployment scaled to zero) | not checked (nothing is running) |
 | Any digest is failed, even if other digests need review | **failed** |
-| Anything else that is not complete: a Pod without an `imageID`, an `imageID` with no digest part, or any digest needing review | **needs review** |
-| Every container in every running Pod has a digest, and every digest is clean (complete scan, no finding at or above the threshold) | **passed** |
-| The workload has no running Pods | not checked (nothing is running) |
+| Anything else that is not complete: a container (including a running ephemeral one) without an `imageID`, an `imageID` with no digest part, or any digest needing review | **needs review** |
+| Every image the workload runs has a digest, and every digest is clean (complete scan, no finding at or above the threshold) | **passed** |
 
 "Needs review" is never shown as passed. The CLI scanning YAML files has no Pods, so the control doesn't apply there. If Kubescape can't list the new kind (no RBAC permission, or storage unavailable), every workload needs review.
 
@@ -586,7 +592,8 @@ Only Go code marks a single resource as skipped today: for rule errors ([`markRe
 **Decision (Q12):** the Go lookup above already knows which workloads have no complete evidence. For this control, it records them as `skipped` with sub-status `requires review`, the same way `seedCELSkips` does, and the rule only fails workloads. The precedence is the one in the workload table:
 
 - A qualifying finding in any image fails the workload, even if another image of the same workload has no complete evidence. A skip never overrides a failure, whichever is recorded first.
-- The workload passes only when every running image it uses has complete evidence and none has a qualifying finding.
+- The workload passes only when every running image it uses, ephemeral containers included, has complete evidence and none has a qualifying finding.
+- A workload with no running Pods is not checked; this is decided before any of the rules above.
 - Everything else is `skipped` / `requires review`.
 
 The other option was a new field in the rule's output (for example `reviewRequired: true`) that the processor turns into `skipped`. It changes the output contract for every rule, so it was not chosen.
@@ -716,6 +723,8 @@ The synchronizer is not changed: `ImageSecretScan` objects are not sent outside 
 | Needs review (Kubescape) | A workload with no result, an `initializing` result or an `incomplete` result is `skipped` with `requires review`, never passed. A failed workload stays failed. If listing the new kind returns 403, every workload needs review |
 | Mixed images in one workload (Kubescape) | A Pod with two containers: image A has a High finding, image B has no `ImageSecretScan` → **failed**. The same with image B `initializing` or `incomplete` → **failed**. Image A complete and clean, image B missing → **needs review**. Both complete and clean → **passed**. Each case is run with the skip recorded before and after the rule's failure, and the result is the same |
 | Mixed images across Pods (Kubescape) | A Deployment in the middle of a rollout: old Pods run image A (finding), new Pods run image B (no evidence yet) → **failed**. An init container image with a finding fails the workload even when every main container image is clean |
+| Ephemeral containers (Kubescape) | A Deployment's app and init images are complete and clean. A running ephemeral container's image has a High finding → **failed**. The same ephemeral image with no `ImageSecretScan`, or `initializing` → **needs review**. After the ephemeral container terminates → **passed** again |
+| No running Pods (Kubescape) | A Deployment scaled to zero, and a CronJob with no running Job, are not checked: not passed, not failed, not needs review |
 | Owned Pods (Kubescape) | A Deployment, a StatefulSet, a DaemonSet and a CronJob each get the digests of their own running Pods, including init containers |
 
 ## Rollout
