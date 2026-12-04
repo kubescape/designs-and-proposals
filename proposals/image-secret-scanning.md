@@ -1,6 +1,7 @@
 # Proposal: Secret Scanning of Container Images in node-agent
 
 - **Status:** Draft – discussion
+- **Control ID:** **C-0331**, "Secrets in container image", allocated to this proposal by @matthyx (Q9). Other control authors: please don't reuse it
 - **Author:** Khuswant Rajpurohit ([@khuswant18](https://github.com/khuswant18))
 - **Date:** 2026-10-03 (updated 2026-10-27 after review, refreshed against `main` on 2026-12-03)
 - **Scope:** [`node-agent`](https://github.com/kubescape/node-agent), [`storage`](https://github.com/kubescape/storage), [`kubescape`](https://github.com/kubescape/kubescape) CLI, [`regolibrary`](https://github.com/kubescape/regolibrary), [`helm-charts`](https://github.com/kubescape/helm-charts); later [`kubevuln`](https://github.com/kubescape/kubevuln)
@@ -40,6 +41,13 @@ Code links are pinned to the commits they were checked against (node-agent `04a9
 - The namespace fix covers `includeNamespaces` as well as `excludeNamespaces`.
 - Corrected: Trivy's rules have no `generic-api-key` rule (that is a gitleaks rule). The control ID question now names a free ID.
 - Q1, Q2, Q7/Q8 and Q10 are moved to [Decided](#decided); [Open questions](#open-questions) keeps only what needs a maintainer decision.
+
+### Changes after the maintainer answers (2026-12-04)
+
+- **Q3, Q9 and Q12 are answered** and moved to [Decided](#decided). No open questions remain.
+- **C-0331** is recorded as this control's ID, here and at the top of the document.
+- The workload result now states its precedence: failed, then needs review, then passed. A skip never overrides a failure ([reporting contract](#reporting-contract), [needs review](#showing-needs-review)).
+- New tests for workloads that run more than one image, where one image has a finding and another has no complete evidence.
 
 ## Summary
 
@@ -558,13 +566,13 @@ The result for **one digest** comes from the objects whose `kubescape.io/image-d
 
 If more than one object has the same digest (the same image under two tags), they describe the same bytes. Take the first result that applies in this order: failed, then clean, then needs review. So one `complete` scan is enough to make the digest clean.
 
-The result for **a workload** comes from all the digests of its running Pods:
+The result for **a workload** comes from all the digests of its running Pods (every container and init container in every running Pod). The rows are checked in order, and the first one that applies wins:
 
 | Situation | Workload result |
 |---|---|
-| Any digest is failed | **failed** |
-| Every container in every running Pod has a digest, and every digest is clean | **passed** |
-| Anything else: a Pod without an `imageID`, an `imageID` with no digest part, or any digest needing review | **needs review** |
+| Any digest is failed, even if other digests need review | **failed** |
+| Anything else that is not complete: a Pod without an `imageID`, an `imageID` with no digest part, or any digest needing review | **needs review** |
+| Every container in every running Pod has a digest, and every digest is clean (complete scan, no finding at or above the threshold) | **passed** |
 | The workload has no running Pods | not checked (nothing is running) |
 
 "Needs review" is never shown as passed. The CLI scanning YAML files has no Pods, so the control doesn't apply there. If Kubescape can't list the new kind (no RBAC permission, or storage unavailable), every workload needs review.
@@ -575,9 +583,15 @@ A Rego rule can only fail a resource. Every input resource that the rule doesn't
 
 Only Go code marks a single resource as skipped today: for rule errors ([`markResourcesSkipped`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/opaprocessor/processorhandler.go#L2132-L2160)) and for CEL rules that can't decide ([`seedCELSkips`](https://github.com/kubescape/kubescape/blob/405b580de5ea35220405ae3c85bbb7c30c934462/core/pkg/opaprocessor/processorhandler.go#L2650)). opa-utils already has the sub-status `requires review` ([statuses.go](https://github.com/kubescape/opa-utils/blob/dccce264f0f3bed29d60b65eda2c9f3914bf47e9/reporthandling/apis/statuses.go#L15)).
 
-**Proposal (Q12):** the Go lookup above already knows which workloads have no complete evidence. For this control, it records them as `skipped` with sub-status `requires review`, the same way `seedCELSkips` does, and the rule only fails workloads. A failed result is never downgraded to skipped. The other option is a new field in the rule's output (for example `reviewRequired: true`) that the processor turns into `skipped`; that changes the output contract for every rule, so we don't propose it.
+**Decision (Q12):** the Go lookup above already knows which workloads have no complete evidence. For this control, it records them as `skipped` with sub-status `requires review`, the same way `seedCELSkips` does, and the rule only fails workloads. The precedence is the one in the workload table:
 
-The control: `C-0331` if maintainers reserve it (Q9; C-0319 to C-0322 are merged and C-0323 to C-0330 are claimed by the Kagent proposals), "Secrets in container image", category `Secrets`. "Findings at or above the threshold" means unique (rule, path) pairs, counted as in [section 6](#6-the-saved-result). It has two inputs:
+- A qualifying finding in any image fails the workload, even if another image of the same workload has no complete evidence. A skip never overrides a failure, whichever is recorded first.
+- The workload passes only when every running image it uses has complete evidence and none has a qualifying finding.
+- Everything else is `skipped` / `requires review`.
+
+The other option was a new field in the rule's output (for example `reviewRequired: true`) that the processor turns into `skipped`. It changes the output contract for every rule, so it was not chosen.
+
+The control: **`C-0331`** (allocated, Q9), "Secrets in container image", category `Secrets`. "Findings at or above the threshold" means unique (rule, path) pairs, counted as in [section 6](#6-the-saved-result). It has two inputs:
 
 | Input | Default | Meaning |
 |---|---|---|
@@ -700,6 +714,8 @@ The synchronizer is not changed: `ImageSecretScan` objects are not sent outside 
 | Protobuf size | The byte limit is checked against the protobuf body the client sends, not JSON |
 | Namespace filters (Kubescape) | With the chart's default `excludeNamespaces`, and with `includeNamespaces` set to an app namespace, the control still reads the results from the `kubescape` namespace |
 | Needs review (Kubescape) | A workload with no result, an `initializing` result or an `incomplete` result is `skipped` with `requires review`, never passed. A failed workload stays failed. If listing the new kind returns 403, every workload needs review |
+| Mixed images in one workload (Kubescape) | A Pod with two containers: image A has a High finding, image B has no `ImageSecretScan` → **failed**. The same with image B `initializing` or `incomplete` → **failed**. Image A complete and clean, image B missing → **needs review**. Both complete and clean → **passed**. Each case is run with the skip recorded before and after the rule's failure, and the result is the same |
+| Mixed images across Pods (Kubescape) | A Deployment in the middle of a rollout: old Pods run image A (finding), new Pods run image B (no evidence yet) → **failed**. An init container image with a finding fails the workload even when every main container image is clean |
 | Owned Pods (Kubescape) | A Deployment, a StatefulSet, a DaemonSet and a CronJob each get the digests of their own running Pods, including init containers |
 
 ## Rollout
@@ -712,14 +728,14 @@ The feature is off by default until the control and the false-alarm check are st
 | 2 | node-agent | Move the overlay marker code (#1085) and the layer and image-status lookup to a shared package. No behaviour change | — |
 | 3 | node-agent | `secretscan` rules: Trivy rule data, keyword check, regex, allowlist, line numbers, tests | — |
 | 4 | node-agent | `secretscan` walker (visible or hidden), image config scan, limits, `fingerprint` and `findingKey`, counting | 2, 3 |
-| 5 | storage | New object type, generated code (including protobuf), cleanup, fencing tests on both storage paths | 1 (Q3) |
+| 5 | storage | New object type, generated code (including protobuf), cleanup, fencing tests on both storage paths | 1 |
 | 6 | node-agent | Config, storage client without `Patch`, metrics | 5 released |
 | 7 | node-agent | `SecretScanManager`: reservation, takeover, owner token, byte limit, write recovery | 4, 6 |
 | 8 | node-agent | Component test, including the no-secret-values test | 7 |
 | 9 | helm-charts | Capability, config, RBAC, storage queue | 7 released |
 | 10 | kubescape | Read Kubescape storage kinds whatever the namespace filter | — |
 | 11 | kubescape | Pod digest lookup in Go, reporting contract, needs review (Q12) | 5 released, 10 |
-| 12 | regolibrary | New control and rule | 11 (Q9) |
+| 12 | regolibrary | Control C-0331 and its rule | 11 |
 | 13 | docs | User docs | 12 |
 | 14 | node-agent | Sidecar support, base-layer skip, per-layer cache | 7 |
 | 15 | kubevuln, helm-charts, kubescape | `secrets` in SecurityException | 12 |
@@ -752,29 +768,26 @@ Later: check whether the container really reads the file (using `ContainerProfil
 
 ## Decided
 
-Q4, Q5 and Q6 were agreed in review. Q11 was checked against the storage code. The others had a proposed answer and no objection so far; they are listed here so they can still be challenged.
+Q3, Q4, Q5, Q6, Q9 and Q12 were agreed in review by @matthyx. Q11 was checked against the storage code. Q1, Q2, Q7, Q8 and Q10 had a proposed answer and no objection; they are listed here so they can still be challenged.
 
 | # | Question | Decision |
 |---|---|---|
 | **Q1** | How should Kubescape read the findings: option B (annotations) or option A (full object, file paths)? | B first, A later when file paths are wanted in the report. Both match by the digest the Pods run. `ImageVulnerabilities` is not used: nothing fills it on current `main`, so it is not an option |
 | **Q2** | Images without a registry digest: the Pod shows `sha256:abc…`, node-agent saves `docker.io/library/app@sha256:abc…`, and storage cleanup compares them as text and deletes the SBOM and CVE report of a running image. **Tested.** | Still a bug on `main` ([discovery.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/discovery.go#L263), [cleanup.go](https://github.com/kubescape/storage/blob/6065ecbcfc41897f31fb10d44e1bcb41b6f1a956/pkg/registry/file/cleanup.go#L870-L877)), and not reported yet. It gets its own storage issue and fix (compare the digest part on both sides, for every kind). The new object uses the same cleanup, so it gets the fix too and doesn't wait for it. Until then these images show as needs review, not passed |
+| **Q3** | Is a new object type in Kubescape storage OK? What name? | Yes: `ImageSecretScan` (plural `imagesecretscans`) in `spdx.softwarecomposition.kubescape.io/v1beta1` |
 | **Q4** | Where should the shared detector live? | `node-agent/pkg/secretscan`; its own repo when a second user (kubevuln, or the MCP tool) needs it |
 | **Q5** | Can we use Trivy's rules as data (Apache-2.0)? | Yes, a chosen subset with credit. No generic entropy rule |
 | **Q6** | `secrets` in SecurityException? | Later PR, behind `riskAcceptance` |
 | **Q7** | Scan all layers, or skip the base image by default? | All layers with the allowlist; skipping the base image is an option |
 | **Q8** | Separate worker, 5 min / 512 MiB / 1,000 findings per image, off by default? | Yes. These are configuration values and can be changed later |
+| **Q9** | Which control ID should we use? | **C-0331**, "Secrets in container image". Allocated by @matthyx after checking regolibrary's default branch and Kubescape issues and PRs for collisions |
 | **Q10** | Match Pod digests to workloads in Go or in Rego? | Go. Rego never sees Pods that have an owner ([section 7](#matching-a-workload-to-its-images-by-digest)). Same pattern as C-0320 to C-0322 |
 | **Q11** | Does storage reject an old writer? | For PUT with `resourceVersion` + `uid`, yes. Tested at storage `81ccbff2` with the real backend, and read again at `6065ecbc`, including the opt-in `genericrest.Store` (section 2). A merge patch without `resourceVersion`, or a PUT without `uid` after delete and re-create, is **not** rejected, so node-agent uses neither. The storage PR tests this on both storage paths through the clientset |
+| **Q12** | How does a workload without complete evidence show as needs review, given that a Rego rule can only fail a resource? | The Go lookup records it as `skipped` / `requires review` for this control. A qualifying finding in any image still fails the workload; it passes only when every running image has complete evidence and none has a qualifying finding ([section 7](#showing-needs-review)) |
 
 ## Open questions
 
-These need a maintainer decision.
-
-| # | Question | Our proposal |
-|---|---|---|
-| **Q3** | Is a new object type in Kubescape storage OK? What name? | Yes, `ImageSecretScan` (plural `imagesecretscans`) in `spdx.softwarecomposition.kubescape.io/v1beta1` |
-| **Q9** | Which control ID should we use? | C-0331. C-0319 to C-0322 are merged and C-0323 to C-0330 are claimed by the Kagent proposals; C-0331 is not used anywhere we could find. Can it be reserved? |
-| **Q12** | How should a workload without complete evidence show as needs review, given that a Rego rule can only fail a resource? | The Go lookup records it as `skipped` with sub-status `requires review` for this control, like `seedCELSkips` does for CEL rules ([section 7](#showing-needs-review)) |
+None. Every question above has an answer. New questions found during implementation will be raised on the PR that needs them.
 
 ## Appendix A: how the claims were tested
 
