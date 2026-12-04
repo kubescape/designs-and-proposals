@@ -86,8 +86,8 @@ The scope still holds, for these reasons:
 
 - **The CRs have nothing pod-shaped left to check.** `Harness.spec.workload` has
   only `image`, `command` and `args`, and `SandboxTemplate.spec.workload` has only
-  `image`. Neither has `securityContext`, `resources`, `volumes` or
-  `serviceAccountName`.
+  `image`. None of the eight Kagent CRDs has `securityContext`, `resources`,
+  `volumes` or `serviceAccountName`.
 - **Image pinning is enforced by the schema.** Both `workload.image` fields must
   match `^[^[:space:]@]+@sha256:[a-f0-9]{64}$`
   ([`Harness`](https://github.com/kagent-dev/kagent/blob/558e3d761d8ed2b0d23bfef1867a9d1915210121/helm/kagent-crds/templates/api.kagent.dev_harnesses.yaml#L243-L249),
@@ -135,7 +135,7 @@ list changed shape.
 | `executeCodeBlocks: true` on `Agent` (its highest-severity control, 9/9) | **The field does not exist anywhere in the CRDs.** Sandboxed execution posture is now expressed via `EgressPolicy.spec.destinations[].origin`, which denies egress by default when unset or empty |
 | An `MCPServer` CRD | **No such CRD.** The live resource is `RemoteMCPServer` (an upstream URL); `ToolServer` was removed in v1.0.x |
 | `Agent` carries pod fields directly | No CR carries pod fields. `Harness` and `SandboxTemplate` set a digest-pinned image (plus `command`/`args` on `Harness`) and `env`; CPU, memory and sandbox class come from the Substrate `WorkerPool` |
-| Four pod-security controls | Out of scope per the non-goal above: the fields they would read don't exist on the v1.0.x CRDs |
+| Four pod-security controls | Out of scope per the non-goal above: no v1.0.x Kagent CRD has pod security fields, and `workload.image` must be digest-pinned by the schema |
 | — | Fields the document predates: `ModelConfig.spec.tokenPassthrough`, `spec.actorJwt`, `spec.allowedNamespaces` (a Gateway-API-style object, not a list), and `EgressPolicy` destinations |
 
 Four of the fifteen proposed controls therefore have no field to check or no
