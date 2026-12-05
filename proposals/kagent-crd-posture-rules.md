@@ -100,13 +100,28 @@ The scope still holds, for these reasons:
 - **Credentials in `spec.env`** are `C-0325`'s finding.
 
 The dividing line for this proposal is therefore: **a rule earns its place only if
-the misconfiguration sits on a Kagent CR field that no existing control reads.** All
-seven rules below meet that test.
+no existing control detects the same misconfiguration.** Two controls can read the
+same field. Shipped `C-0327` reads `RemoteMCPServer.spec.headersFrom[].value` to
+decide whether any authentication is declared
+([rule](https://github.com/kubescape/regolibrary/blob/dec21526404e40214483512fc5792b78dd5a82b4/rules/kagent-mcp-server-unauthenticated/raw.rego#L14-L33)),
+and `C-0325` reads the same value to find credentials stored inline. An inline
+`Authorization` header passes `C-0327` and still fails `C-0325`. All seven rules
+below meet that test.
 
-There is no separate shift-left gap either. The worker settings live on the
-`WorkerPool`, and a file scan of a `WorkerPool` manifest already gets `C-0312`,
+For the worker there is no separate shift-left gap. The worker settings live on
+the `WorkerPool`, and a file scan of a `WorkerPool` manifest already gets `C-0312`,
 `C-0313` and `C-0317` (at both `ate.dev/v1alpha1` and `ate.dev/v1` since
 kubescape/regolibrary#1015).
+
+That coverage stops at the `WorkerPool`. A Kagent `SandboxTemplate` or `Harness`
+can name a digest-pinned `workload.image` from a registry outside the configured
+allowlist while its `WorkerPool` uses an allowed image. No current control reads
+that field: `C-0313` matches the Agent Sandbox `SandboxTemplate`
+(`extensions.agents.x-k8s.io`) and `WorkerPool`, not `api.kagent.dev`
+([rule metadata](https://github.com/kubescape/regolibrary/blob/dec21526404e40214483512fc5792b78dd5a82b4/rules/agent-runtime-image-registries/rule.metadata.json)),
+and `C-0237` matches only Kubernetes workloads. A manifest scan can therefore miss
+an image policy gap on these two CRs even when the `WorkerPool` checks run. Image
+policy controls for Kagent CRs are out of scope for this proposal.
 
 ### Admission control
 
@@ -916,7 +931,8 @@ real-cluster evidence.
 **Cover pod security on the CRs too, for shift-left signal.** Rejected: the v1.0.x
 CRs have no pod security fields to check (see the non-goal). Image pinning is
 enforced by the CRD schema, and the worker settings are checked on `WorkerPool` by
-`C-0312`, `C-0313` and `C-0317`, in file scans too.
+`C-0312`, `C-0313` and `C-0317`, in file scans too. The registry of a Kagent CR's
+own `workload.image` is not covered and stays out of scope (see the non-goal).
 
 **Implement all fifteen controls from the 2025 document as written.** Not
 possible — four have no field or no resource to match. Re-deriving against the
