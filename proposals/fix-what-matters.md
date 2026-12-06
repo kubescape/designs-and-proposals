@@ -163,7 +163,7 @@ The pieces exist. Nobody joins them, and in-cluster agents cannot reach most of 
 | Blast radius | `core/pkg/rbacgraph` (escalation paths), `core/pkg/attackpath` (workload → ServiceAccount) | No, CLI only (`analyze_rbac_escalation_paths`) |
 | Fix available | every vulnerability report | Yes, one report at a time |
 | Exploited (KEV, EPSS) | CLI image scan (kubescape#4207, #4453, #4520) | No: kubevuln does not keep it, and storage's vulnerability report has no field for it |
-| Failing controls | configuration scan summaries (stored by a default install) | Partly: no tool reads the summaries |
+| Failing controls | configuration scan summaries (stored by a default install); full scans only with `continuousScan: enable`, which the chart leaves off | `kubescape mcpserver` lists the summaries (kubescape#4301); the storage endpoint's configuration tools read only full scans, so on a default install they find nothing (fix in progress, 10.1) |
 | Accepted risk | `SecurityException` / `ClusterSecurityException` (`kubescape.io/v1beta1`, vulnerabilities and posture) | No: the CLI applies them to scans only |
 | Upgrade advice | the Headlamp plugin's upgrade list (`src/vulnerabilities/upgrades.ts`) | No, UI only |
 | Workarounds | generated NetworkPolicies, seccomp profiles (storage) | Not through any tool |
@@ -297,8 +297,39 @@ Rules:
 | `fix_plan` | Which few actions clear the most risk, and what if there is no fix? (7.10) | top 10 actions |
 | `top_exploited` | Which loaded CVEs in the cluster are known to be exploited (KEV) or likely to be (EPSS)? | 20 |
 
-All tools are read-only and follow the same rules as the existing ones: a `limit`, paging, and always `total`,
-`returned` and `truncated` in the answer.
+All tools are read-only and always give `total`, `returned` and `truncated` in the answer. How they keep answers
+small is in 7.4.1.
+
+#### 7.4.1 Small answers come from filters and sorting, not paging
+
+Raised by Ben at the November 24, 2026 community meeting: paging helps a program that processes a page and frees its
+memory, but an agent appends every page to its context. Reading a large result page by page costs the agent as much as
+reading it at once. So these tools are built to answer in one call:
+
+- **Filter and sort in storage.** Each tool takes the filters its question needs (`namespace`, `min_severity`,
+  `loaded_only`, `fixable_only`, `kind`, ...) and returns items in a fixed, documented order (score, then severity,
+  then ID). The first item is always the most important one, so the default answer is the useful one.
+- **Counts first, then the top N.** Every answer starts with counts over everything that matched (by severity,
+  loaded, fixable, namespace), then the top N items with their reasons. Counts alone often answer the question.
+- **`limit` is a cap, not a page size.** It defaults to the size in the table above and has a maximum.
+- **Narrow, don't page.** When an answer is truncated, it says which filters would cut it most, from the counts
+  (for example `"narrow_with": {"namespace": {"payments": 812, "web": 40}}`). The tool descriptions tell agents to
+  narrow instead of asking for the next page.
+- **Paging stays for programs.** `offset` or `continue` remain for the Headlamp plugin, the CLI's JSON output and
+  exports, which do read every item. They are not how an agent is expected to use the tools.
+- **The size cap is a backstop.** The endpoint's `maxResponseBytes` still applies. An answer above it fails with a
+  hint that leads to a smaller answer from the first call, never "fetch the next page" (storage#515).
+
+What the endpoint showed: on nginx, the whole vulnerability report is 5.7 MB, and `list_vulnerabilities_in_manifest`
+with `min_severity` and `limit` answers in 1.7 KB, most severe first.
+
+#### 7.4.2 No tool waits on a scan
+
+The tools read stored results only. None of them starts a scan or waits for one, so a call is bounded by the endpoint's
+call timeout. If the data behind an answer is not ready yet (index still building, reports still queued), the answer
+says `complete: false` and `pending` instead of waiting (7.5). On-demand image scanning was discussed at the same
+meeting for `kubescape mcpserver`; if a tool there needs a long scan, it should return a scan ID and a second tool
+should fetch the result, rather than hold the agent's call open.
 
 **How one question flows:**
 
@@ -658,6 +689,23 @@ flowchart LR
 | 8. Fix plan and front ends | `fix_plan` (upgrades and workarounds); "Fix first" view in Headlamp; `kubescape prioritize`; risk metrics in prometheus-exporter | kubescape, storage, headlamp-plugin, prometheus-exporter |
 
 Each phase is useful on its own.
+
+### 10.1 Status and next steps (December 2026)
+
+Phase 1 is in progress. Each item is one PR with a linked issue, tests and a kind run.
+
+| Item | Status |
+|---|---|
+| One copy of the read tools: `kubescape mcpserver` serves storage's `pkg/mcp/tools` | Done (kubescape#4875) |
+| Every tool has a way to a smaller answer from the first call; `limit` on the list tools; pages detect a changed object | Done (storage#515) |
+| Configuration scan summaries on the endpoint (`list_configuration_security_scan_summaries`) and in `kubescape-mcp-reader` | In progress (storage, helm-charts) |
+| `kubescape mcpserver` uses the shared summaries tool, and its own copy is removed | After the storage release |
+| Counts first and `narrow_with` on the existing vulnerability tools (7.4.1) | Next |
+| `loaded_only` filter (the `filtered` report as a signal) | Next |
+| Generated NetworkPolicies and seccomp profiles readable through the endpoint | Next |
+
+Phase 2 (the query tools and the index) starts with `failing_resources_by_control` on the summaries, since it needs no
+index and works on a default install, then `top_vulnerabilities` with the index.
 
 ## 11. Test plan
 
