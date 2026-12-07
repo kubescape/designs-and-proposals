@@ -605,7 +605,8 @@ names, with the caller's permissions (7.7), and keeps the finding `accepted` onl
 
 | Check, at the time of the answer | If it fails, the finding is |
 |---|---|
-| The exception still exists (same UID) | open, `exception: {name, state: "removed"}` |
+| The match records the exception's UID and generation (`sourceUID`, `sourceGeneration`) | `accepted: unknown`, `reason: "report predates exception tracking"` |
+| The exception still exists with that UID (not deleted, not recreated under the same name) | open, `exception: {name, state: "removed"}` |
 | Its entry for this CVE (ID or alias) still suppresses (`not_affected`, `fixed`, or `affected` with no fix coming) | open, `state: "changed"` |
 | The entry has not expired (its own `expiresAt`, else the exception's: kubevuln's `effectiveExpiresAt` rule) | open, `state: "expired"` |
 | The exception's `generation` is the one kubevuln evaluated | `accepted: unknown`, `reason: "exception changed since the last scan"` |
@@ -616,13 +617,18 @@ names, with the caller's permissions (7.7), and keeps the finding `accepted` onl
 - `unknown` is never demoted: the finding ranks as open and carries the reason, like every other `unknown` (6).
 - The generation check covers edits the other checks cannot see, such as an exception narrowed to fewer workloads.
   It needs two additive fields on storage's `IgnoreRule`, `sourceUID` and `sourceGeneration`, which kubevuln fills
-  (it already has the UID). On reports stored before that, the generation check is skipped and the others still run.
+  (it already has the UID).
+- A report stored before those fields exist cannot prove which exception, or which version of it, hid the finding:
+  the exception may have been narrowed or recreated under the same name since. So a match without them is never
+  `accepted`: it is `unknown` and ranks as open until kubevuln re-evaluates the report. The ranking does not match
+  exceptions against workloads itself, so kubevuln stays the only place that decides scope.
 - An ignored match that names no exception (grype's own ignore rules) stays as kubevuln stored it, and says so.
 - Cost: one read per distinct exception in an answer, usually a handful. The chart's optional reader roles get
   `get` and `list` on `securityexceptions` and `clustersecurityexceptions`.
 - **Catching up (kubevuln, follow-up):** on a change or delete, the informer re-evaluates the stored reports that
-  name that exception, and it wakes at the next `expiresAt`. Then the stored report catches up too. The read-time
-  check stays, so the answer is right in between.
+  name that exception, and it wakes at the next `expiresAt`. Once, after upgrading, it re-evaluates stored reports
+  whose ignored matches lack `sourceUID` or `sourceGeneration`, so old reports do not stay `unknown` until the next
+  scan. Then the stored report catches up too. The read-time check stays, so the answer is right in between.
 
 ### 7.14 The same ranking without an agent
 
@@ -780,6 +786,10 @@ questions.
   gives the expected state (`expired`, `removed`, `changed`, `unknown`), and the finding ranks as open; after kubevuln
   re-evaluates, the stored report agrees with the answer. On kind: an exception with `expiresAt` two minutes ahead,
   ranked before and after it passes, with no scan in between.
+- Reports stored before `sourceUID`/`sourceGeneration`: an exception covering workloads A and B is narrowed to B, and
+  another is deleted and recreated under the same name; in both cases every finding from the old report is
+  `unknown` and ranks as open. After kubevuln's one-time re-evaluation, A's finding is open, B's is accepted, and the
+  recreated exception's findings carry its new UID.
 - Load test: report saves with and without the index.
 - History: a finding keeps its `first_seen` across a report refresh, a storage restart and an index rebuild; a removed
   finding is resolved; one that comes back is `reappeared`; the first start records only `baseline`; resolved rows go
