@@ -584,15 +584,45 @@ for vulnerabilities and for controls.
 
 - **Vulnerabilities:** kubevuln already applies them when it stores a report (`adapters/v1/securityexception.go`).
   A finding with VEX status `not_affected` or `fixed`, or an `affected` one that states no fix is coming, is moved
-  from `matches` to `ignoredMatches`, with the rule that hid it and the exception it came from. The ranking does not
-  match exceptions a second time: it reads `matches` as the open findings and `ignoredMatches` as the accepted ones,
-  so kubevuln and the ranking cannot disagree.
+  from `matches` to `ignoredMatches`, with the rule that hid it and the exception it came from (`sourceKind`,
+  `sourceName`, `sourceNamespace`). The ranking reads `matches` as the open findings. It does not take
+  `ignoredMatches` as accepted on trust (next section).
 - **Controls:** the CLI's scans apply posture exceptions (`core/cautils/getter/crdexceptionsgetter.go`); failing
   controls as findings (7.12) reuse that matching.
 - An accepted finding is marked `accepted`, names the exception, and moves below every finding that is not accepted.
 - It is never hidden: `what_to_fix_first` reports how many findings were accepted, and `include_accepted: true` lists
   them. The existing vulnerability tools get the same count first (10.1).
-- An expired exception no longer counts (kubevuln already skips expired entries).
+
+#### 7.13.1 A stored suppression can be stale
+
+kubevuln checks exceptions only when it handles a scan of the image (`reconcileCachedCVE` in
+`core/services/scan.go`). Its SecurityException informer only clears a cache. So when an exception expires, is
+deleted or is edited after the report was stored, the finding stays in `ignoredMatches` until the next scan. Read as
+it is, the ranking would keep it below the open findings.
+
+So the ranking checks each suppression when it answers. For an ignored match, it reads the exception the match
+names, with the caller's permissions (7.7), and keeps the finding `accepted` only if every check passes:
+
+| Check, at the time of the answer | If it fails, the finding is |
+|---|---|
+| The exception still exists (same UID) | open, `exception: {name, state: "removed"}` |
+| Its entry for this CVE (ID or alias) still suppresses (`not_affected`, `fixed`, or `affected` with no fix coming) | open, `state: "changed"` |
+| The entry has not expired (its own `expiresAt`, else the exception's: kubevuln's `effectiveExpiresAt` rule) | open, `state: "expired"` |
+| The exception's `generation` is the one kubevuln evaluated | `accepted: unknown`, `reason: "exception changed since the last scan"` |
+| The caller may read the exception | `accepted: unknown`, `reason: "no permission to read SecurityExceptions"` |
+
+- An open finding is ranked like any other open finding, and says which exception no longer covers it, so the user
+  sees why it came back.
+- `unknown` is never demoted: the finding ranks as open and carries the reason, like every other `unknown` (6).
+- The generation check covers edits the other checks cannot see, such as an exception narrowed to fewer workloads.
+  It needs two additive fields on storage's `IgnoreRule`, `sourceUID` and `sourceGeneration`, which kubevuln fills
+  (it already has the UID). On reports stored before that, the generation check is skipped and the others still run.
+- An ignored match that names no exception (grype's own ignore rules) stays as kubevuln stored it, and says so.
+- Cost: one read per distinct exception in an answer, usually a handful. The chart's optional reader roles get
+  `get` and `list` on `securityexceptions` and `clustersecurityexceptions`.
+- **Catching up (kubevuln, follow-up):** on a change or delete, the informer re-evaluates the stored reports that
+  name that exception, and it wakes at the next `expiresAt`. Then the stored report catches up too. The read-time
+  check stays, so the answer is right in between.
 
 ### 7.14 The same ranking without an agent
 
@@ -719,7 +749,8 @@ Phase 1 is in progress. Each item is one PR with a linked issue, tests and a kin
 | Counts first and `narrow_with` on the existing vulnerability tools (7.4.1) | Next |
 | `loaded_only` filter (the `filtered` report as a signal) | Next |
 | Generated NetworkPolicies and seccomp profiles readable through the endpoint | Next |
-| Accepted findings (`ignoredMatches`) counted and listable in the vulnerability tools | Next |
+| Accepted findings (`ignoredMatches`) counted and listable in the vulnerability tools, with the read-time exception check (7.13.1) | Next |
+| `sourceUID` and `sourceGeneration` on `IgnoreRule` (storage, kubevuln); kubevuln re-evaluates on an exception change or expiry | Next |
 | `storage_mcp_tool_truncated_total` (10.2); numeric `continue` tokens accepted | Next |
 | Docs: the endpoint with any MCP client and a ServiceAccount token | Next |
 
@@ -744,6 +775,11 @@ questions.
 - Fuzz tests for filters and paging.
 - The Security Agent's rendered chart passes the `AgentRuntimeHardening` framework.
 - Accepted findings: a report with `ignoredMatches` gives the same open and accepted counts as kubevuln.
+- Stale suppressions (7.13.1): a report is stored while an exception is valid; before the next scan the exception
+  expires, is deleted, loses the CVE's entry, is edited (new generation), or the caller loses read access. Each case
+  gives the expected state (`expired`, `removed`, `changed`, `unknown`), and the finding ranks as open; after kubevuln
+  re-evaluates, the stored report agrees with the answer. On kind: an exception with `expiresAt` two minutes ahead,
+  ranked before and after it passes, with no scan in between.
 - Load test: report saves with and without the index.
 - History: a finding keeps its `first_seen` across a report refresh, a storage restart and an index rebuild; a removed
   finding is resolved; one that comes back is `reappeared`; the first start records only `baseline`; resolved rows go
