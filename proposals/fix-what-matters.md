@@ -163,8 +163,8 @@ The pieces exist. Nobody joins them, and in-cluster agents cannot reach most of 
 | Blast radius | `core/pkg/rbacgraph` (escalation paths), `core/pkg/attackpath` (workload → ServiceAccount) | No, CLI only (`analyze_rbac_escalation_paths`) |
 | Fix available | every vulnerability report | Yes, one report at a time |
 | Exploited (KEV, EPSS) | CLI image scan (kubescape#4207, #4453, #4520) | No: kubevuln does not keep it, and storage's vulnerability report has no field for it |
-| Failing controls | configuration scan summaries (stored by a default install) | Partly: no tool reads the summaries |
-| Accepted risk | `SecurityException` / `ClusterSecurityException` (`kubescape.io/v1beta1`, vulnerabilities and posture) | No: the CLI applies them to scans only |
+| Failing controls | configuration scan summaries (stored by a default install); full scans only with `continuousScan: enable`, which the chart leaves off | `kubescape mcpserver` lists the summaries (kubescape#4301); the storage endpoint's configuration tools read only full scans, so on a default install they find nothing (fix in progress, 10.1) |
+| Accepted risk | `SecurityException` / `ClusterSecurityException` (`kubescape.io/v1beta1`, vulnerabilities and posture) | Partly: kubevuln applies the vulnerability ones to stored reports and keeps the hidden findings in `ignoredMatches` with the exception behind each; no tool reads `ignoredMatches`, and posture exceptions are applied by CLI scans only |
 | Upgrade advice | the Headlamp plugin's upgrade list (`src/vulnerabilities/upgrades.ts`) | No, UI only |
 | Workarounds | generated NetworkPolicies, seccomp profiles (storage) | Not through any tool |
 | Hardening from runtime | `get_configuration_drift` | No, CLI only |
@@ -239,7 +239,10 @@ flowchart LR
 | **Fixable** | yes, no | grafana: 159 of the 183 loaded have a fixed version | the vulnerability report |
 
 A signal is `unknown` when the data is not there yet (for example, the container is still being profiled) or when the
-caller is not allowed to read it.
+caller is not allowed to read it. Signals, `complete` and the evidence behind each reason use the shared result
+semantics of [`shared-analysis-semantics.md`](shared-analysis-semantics.md) (completeness, typed limitations,
+structured reasons, provenance), so the ranking reports "unknown" the same way as the analyzers it reads, rather than
+in a format of its own.
 
 ### 7.3 The score
 
@@ -297,8 +300,39 @@ Rules:
 | `fix_plan` | Which few actions clear the most risk, and what if there is no fix? (7.10) | top 10 actions |
 | `top_exploited` | Which loaded CVEs in the cluster are known to be exploited (KEV) or likely to be (EPSS)? | 20 |
 
-All tools are read-only and follow the same rules as the existing ones: a `limit`, paging, and always `total`,
-`returned` and `truncated` in the answer.
+All tools are read-only and always give `total`, `returned` and `truncated` in the answer. How they keep answers
+small is in 7.4.1.
+
+#### 7.4.1 Small answers come from filters and sorting, not paging
+
+Raised by Ben at the November 24, 2026 community meeting: paging helps a program that processes a page and frees its
+memory, but an agent appends every page to its context. Reading a large result page by page costs the agent as much as
+reading it at once. So these tools are built to answer in one call:
+
+- **Filter and sort in storage.** Each tool takes the filters its question needs (`namespace`, `min_severity`,
+  `loaded_only`, `fixable_only`, `kind`, ...) and returns items in a fixed, documented order (score, then severity,
+  then ID). The first item is always the most important one, so the default answer is the useful one.
+- **Counts first, then the top N.** Every answer starts with counts over everything that matched (by severity,
+  loaded, fixable, namespace), then the top N items with their reasons. Counts alone often answer the question.
+- **`limit` is a cap, not a page size.** It defaults to the size in the table above and has a maximum.
+- **Narrow, don't page.** When an answer is truncated, it says which filters would cut it most, from the counts
+  (for example `"narrow_with": {"namespace": {"payments": 812, "web": 40}}`). The tool descriptions tell agents to
+  narrow instead of asking for the next page.
+- **Paging stays for programs.** `offset` or `continue` remain for the Headlamp plugin, the CLI's JSON output and
+  exports, which do read every item. They are not how an agent is expected to use the tools.
+- **The size cap is a backstop.** The endpoint's `maxResponseBytes` still applies. An answer above it fails with a
+  hint that leads to a smaller answer from the first call, never "fetch the next page" (storage#515).
+
+What the endpoint showed: on nginx, the whole vulnerability report is 5.7 MB, and `list_vulnerabilities_in_manifest`
+with `min_severity` and `limit` answers in 1.7 KB, most severe first.
+
+#### 7.4.2 No tool waits on a scan
+
+The tools read stored results only. None of them starts a scan or waits for one, so a call is bounded by the endpoint's
+call timeout. If the data behind an answer is not ready yet (index still building, reports still queued), the answer
+says `complete: false` and `pending` instead of waiting (7.5). On-demand image scanning was discussed at the same
+meeting for `kubescape mcpserver`; if a tool there needs a long scan, it should return a scan ID and a second tool
+should fetch the result, rather than hold the agent's call open.
 
 **How one question flows:**
 
@@ -465,9 +499,15 @@ Quick wins: 3 workloads need only an image upgrade to clear all loaded critical 
 New since yesterday: 2 loaded critical CVEs in payments/api; control C-0016 started failing on shop/web
 ```
 
-`RemoteMCPServer` cannot trust a custom CA today ([kagent#3662](https://github.com/kagent-dev/kagent/issues/3662),
-where we offered the change). Until then, the same tools work with the Gemini CLI as documented in storage's endpoint
-docs, and the chart value stays off.
+**The agent passes Kubescape's own Kagent rules.** The `AgentRuntimeHardening` framework checks Kagent installs
+([`kagent-crd-posture-rules.md`](kagent-crd-posture-rules.md); C-0327 "Kagent MCP server unauthenticated" is merged).
+The Security Agent's `RemoteMCPServer` authenticates with its ServiceAccount token and keeps TLS verification on, and
+the chart tests scan the rendered agent with that framework, so Kubescape's agent never fails Kubescape's rules.
+
+**Without Kagent.** `RemoteMCPServer` cannot trust a custom CA today ([kagent#3662](https://github.com/kagent-dev/kagent/issues/3662),
+open since November 13, where we offered the change). Until then the chart value stays off, and the same tools and the
+Kubescape skill work with any MCP client that sends a ServiceAccount token (Gemini CLI, Claude, Cursor), as shown
+live at the November 24 community meeting. A docs page covers that setup.
 
 ### 7.9 Hardening from runtime
 
@@ -540,12 +580,55 @@ It reads the configuration scan summaries a default install already stores, so i
 ### 7.13 Accepted risk: SecurityExceptions
 
 Users already record accepted risk in `SecurityException` and `ClusterSecurityException` (`kubescape.io/v1beta1`),
-for vulnerabilities and for controls. Today only the CLI's scans apply them. The ranking applies the same matching:
+for vulnerabilities and for controls.
 
+- **Vulnerabilities:** kubevuln already applies them when it stores a report (`adapters/v1/securityexception.go`).
+  A finding with VEX status `not_affected` or `fixed`, or an `affected` one that states no fix is coming, is moved
+  from `matches` to `ignoredMatches`, with the rule that hid it and the exception it came from (`sourceKind`,
+  `sourceName`, `sourceNamespace`). The ranking reads `matches` as the open findings. It does not take
+  `ignoredMatches` as accepted on trust (next section).
+- **Controls:** the CLI's scans apply posture exceptions (`core/cautils/getter/crdexceptionsgetter.go`); failing
+  controls as findings (7.12) reuse that matching.
 - An accepted finding is marked `accepted`, names the exception, and moves below every finding that is not accepted.
-- It is never hidden: `what_to_fix_first` reports how many findings were accepted, and `include_accepted: true` lists them.
-- An expired exception no longer counts.
-- The matching code is the CLI's, shared, so the scans and the ranking never disagree.
+- It is never hidden: `what_to_fix_first` reports how many findings were accepted, and `include_accepted: true` lists
+  them. The existing vulnerability tools get the same count first (10.1).
+
+#### 7.13.1 A stored suppression can be stale
+
+kubevuln checks exceptions only when it handles a scan of the image (`reconcileCachedCVE` in
+`core/services/scan.go`). Its SecurityException informer only clears a cache. So when an exception expires, is
+deleted or is edited after the report was stored, the finding stays in `ignoredMatches` until the next scan. Read as
+it is, the ranking would keep it below the open findings.
+
+So the ranking checks each suppression when it answers. For an ignored match, it reads the exception the match
+names, with the caller's permissions (7.7), and keeps the finding `accepted` only if every check passes:
+
+| Check, at the time of the answer | If it fails, the finding is |
+|---|---|
+| The match records the exception's UID and generation (`sourceUID`, `sourceGeneration`) | `accepted: unknown`, `reason: "report predates exception tracking"` |
+| The exception still exists with that UID (not deleted, not recreated under the same name) | open, `exception: {name, state: "removed"}` |
+| Its entry for this CVE (ID or alias) still suppresses (`not_affected`, `fixed`, or `affected` with no fix coming) | open, `state: "changed"` |
+| The entry has not expired (its own `expiresAt`, else the exception's: kubevuln's `effectiveExpiresAt` rule) | open, `state: "expired"` |
+| The exception's `generation` is the one kubevuln evaluated | `accepted: unknown`, `reason: "exception changed since the last scan"` |
+| The caller may read the exception | `accepted: unknown`, `reason: "no permission to read SecurityExceptions"` |
+
+- An open finding is ranked like any other open finding, and says which exception no longer covers it, so the user
+  sees why it came back.
+- `unknown` is never demoted: the finding ranks as open and carries the reason, like every other `unknown` (6).
+- The generation check covers edits the other checks cannot see, such as an exception narrowed to fewer workloads.
+  It needs two additive fields on storage's `IgnoreRule`, `sourceUID` and `sourceGeneration`, which kubevuln fills
+  (it already has the UID).
+- A report stored before those fields exist cannot prove which exception, or which version of it, hid the finding:
+  the exception may have been narrowed or recreated under the same name since. So a match without them is never
+  `accepted`: it is `unknown` and ranks as open until kubevuln re-evaluates the report. The ranking does not match
+  exceptions against workloads itself, so kubevuln stays the only place that decides scope.
+- An ignored match that names no exception (grype's own ignore rules) stays as kubevuln stored it, and says so.
+- Cost: one read per distinct exception in an answer, usually a handful. The chart's optional reader roles get
+  `get` and `list` on `securityexceptions` and `clustersecurityexceptions`.
+- **Catching up (kubevuln, follow-up):** on a change or delete, the informer re-evaluates the stored reports that
+  name that exception, and it wakes at the next `expiresAt`. Once, after upgrading, it re-evaluates stored reports
+  whose ignored matches lack `sourceUID` or `sourceGeneration`, so old reports do not stay `unknown` until the next
+  scan. Then the stored report catches up too. The read-time check stays, so the answer is right in between.
 
 ### 7.14 The same ranking without an agent
 
@@ -659,12 +742,54 @@ flowchart LR
 
 Each phase is useful on its own.
 
+### 10.1 Status and next steps (December 2026)
+
+Phase 1 is in progress. Each item is one PR with a linked issue, tests and a kind run.
+
+| Item | Status |
+|---|---|
+| One copy of the read tools: `kubescape mcpserver` serves storage's `pkg/mcp/tools` | Done (kubescape#4875) |
+| Every tool has a way to a smaller answer from the first call; `limit` on the list tools; pages detect a changed object | Done (storage#515) |
+| Configuration scan summaries on the endpoint (`list_configuration_security_scan_summaries`) and in `kubescape-mcp-reader` | In progress (storage, helm-charts) |
+| `kubescape mcpserver` uses the shared summaries tool, and its own copy is removed | After the storage release |
+| Counts first and `narrow_with` on the existing vulnerability tools (7.4.1) | Next |
+| `loaded_only` filter (the `filtered` report as a signal) | Next |
+| Generated NetworkPolicies and seccomp profiles readable through the endpoint | Next |
+| Accepted findings (`ignoredMatches`) counted and listable in the vulnerability tools, with the read-time exception check (7.13.1) | Next |
+| `sourceUID` and `sourceGeneration` on `IgnoreRule` (storage, kubevuln); kubevuln re-evaluates on an exception change or expiry | Next |
+| `storage_mcp_tool_truncated_total` (10.2); numeric `continue` tokens accepted | Next |
+| Docs: the endpoint with any MCP client and a ServiceAccount token | Next |
+
+Phase 2 (the query tools and the index) starts with `failing_resources_by_control` on the summaries, since it needs no
+index and works on a default install, then `top_vulnerabilities` with the index.
+
+### 10.2 Knowing whether it is used
+
+The project has no telemetry and cannot see how agents use the MCP tools (community meeting, October 27). Nothing here
+phones home. Storage already exports, per tool, `storage_mcp_tool_calls_total`, `storage_mcp_tool_call_duration_seconds`
+and `storage_mcp_tool_response_bytes`, in the user's own Prometheus. One more counter,
+`storage_mcp_tool_truncated_total{tool}`, shows how often answers are cut off. A user, or a maintainer on a test
+cluster, can then see which tools agents call, how large the answers are, and whether a tool's default is too big
+(truncated often) or an agent pages instead of narrowing. The CI benchmark (section 11) measures the same on fixed
+questions.
+
 ## 11. Test plan
 
 - Unit tests for each signal, including every `unknown` case.
 - The fixed test cluster (7.3) checks the ranking order in CI.
 - Every tool × (allowed, denied, other namespace), on fake data and on kind.
 - Fuzz tests for filters and paging.
+- The Security Agent's rendered chart passes the `AgentRuntimeHardening` framework.
+- Accepted findings: a report with `ignoredMatches` gives the same open and accepted counts as kubevuln.
+- Stale suppressions (7.13.1): a report is stored while an exception is valid; before the next scan the exception
+  expires, is deleted, loses the CVE's entry, is edited (new generation), or the caller loses read access. Each case
+  gives the expected state (`expired`, `removed`, `changed`, `unknown`), and the finding ranks as open; after kubevuln
+  re-evaluates, the stored report agrees with the answer. On kind: an exception with `expiresAt` two minutes ahead,
+  ranked before and after it passes, with no scan in between.
+- Reports stored before `sourceUID`/`sourceGeneration`: an exception covering workloads A and B is narrowed to B, and
+  another is deleted and recreated under the same name; in both cases every finding from the old report is
+  `unknown` and ranks as open. After kubevuln's one-time re-evaluation, A's finding is open, B's is accepted, and the
+  recreated exception's findings carry its new UID.
 - Load test: report saves with and without the index.
 - History: a finding keeps its `first_seen` across a report refresh, a storage restart and an index rebuild; a removed
   finding is resolved; one that comes back is `reappeared`; the first start records only `baseline`; resolved rows go
@@ -695,11 +820,16 @@ Each phase is useful on its own.
    `changes_since` is durable either way.)
 3. The default points, and whether users set them in the chart or in a config map.
 4. Whether the Security Agent lives in the operator chart or its own chart.
-5. Whether blast radius should also use attack-path results once [`attack-path-analysis.md`](attack-path-analysis.md)
-   ships.
+5. ~~Whether blast radius should also use attack-path results~~ Proposed: blast radius stays the ServiceAccount's
+   reach (7.2); once the scenario library of [`declarative-attack-path-scenarios.md`](declarative-attack-path-scenarios.md)
+   exists, a `TRUE` scenario for a workload is added as a reason, and `UNKNOWN` stays `unknown`. The engine itself
+   remains a non-goal.
 6. KEV and EPSS: fields on each match in the vulnerability report (proposed), or a separate small object per image.
-7. Whether VEX `not_affected` statements, once ingested, should count like an accepted exception.
-8. Where the shared ranking package lives so that the CLI, storage and prometheus-exporter can all import it.
+7. ~~Whether VEX `not_affected` statements should count like an accepted exception~~ Answered: kubevuln already
+   treats them as exceptions and moves those findings to `ignoredMatches` (7.13).
+8. Where the shared ranking package lives so that the CLI, storage and prometheus-exporter can all import it. The
+   multi-cluster hub of [`multi-cluster-data-plane.md`](multi-cluster-data-plane.md) could import it too; a fleet-wide
+   ranking is out of scope here.
 
 ## 14. References
 
@@ -708,7 +838,11 @@ Each phase is useful on its own.
 - `core/pkg/vulnexposure`, `core/pkg/exposure`, `core/pkg/networkpolicy`, `core/pkg/rbacgraph`, `core/pkg/attackpath`
   in kubescape
 - KEV and EPSS in the CLI image scan: kubescape#4207, #4453, #4520
+- Related proposals: [`shared-analysis-semantics.md`](shared-analysis-semantics.md),
+  [`declarative-attack-path-scenarios.md`](declarative-attack-path-scenarios.md),
+  [`multi-cluster-data-plane.md`](multi-cluster-data-plane.md), [`kagent-crd-posture-rules.md`](kagent-crd-posture-rules.md)
 - SecurityException CRDs: `charts/kubescape-operator/crds/security-exception.crd.yaml` in helm-charts;
+  `adapters/v1/securityexception.go` in kubevuln;
   `core/cautils/getter/crdexceptionsgetter.go` in kubescape
 - Headlamp plugin upgrade list: `src/vulnerabilities/upgrades.ts` in headlamp-plugin
 - [kagent-dev/kagent#3662](https://github.com/kagent-dev/kagent/issues/3662): custom CA for `RemoteMCPServer`
