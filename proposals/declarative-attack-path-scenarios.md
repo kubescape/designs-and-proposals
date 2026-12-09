@@ -430,7 +430,7 @@ The entry-point question was resolved after the December 8 community-meeting
 demo: Phase 4 extends the existing `--view` selector with `attack-scenario`
 instead of keeping the demo-only `--seek` flag or adding a new top-level
 subcommand. The remaining product-contract decisions are listed in
-[the Phase 4 follow-up](#remaining-decisions).
+[the Phase 4 follow-up](#decisions-resolved-by-review).
 
 Custom user-supplied scenario files remain outside Phase 4A. Their trust label,
 loader boundary and distribution model require a later proposal.
