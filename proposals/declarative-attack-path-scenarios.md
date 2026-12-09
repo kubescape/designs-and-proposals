@@ -1,9 +1,10 @@
 # Proposal: Declarative attack path scenarios over Kubescape's static analyzers
 
-- **Status:** Draft – discussion. Not reviewed or approved by any maintainer.
+- **Status:** Merged design; Phases 1 to 3 are implemented. Phase 4 follow-up is under discussion.
 - **Author:** Seoyeon Kim ([@ye11oc4t](https://github.com/ye11oc4t))
 - **Contributors:** [@dhlife09](https://github.com/dhlife09), [@jiwhan8655](https://github.com/jiwhan8655), [@Dog-Parka](https://github.com/Dog-Parka)
 - **Date:** 2026-12-02
+- **Updated:** 2026-12-10, after the December 8 Kubescape community meeting
 - **Scope:** [`kubescape`](https://github.com/kubescape/kubescape) (a new library package next to `core/pkg/attackpath`). Scenario definitions may later move to [`regolibrary`](https://github.com/kubescape/regolibrary) (see [open questions](#open-questions)).
 - **Related:**
   - [`attack-path-analysis`](./attack-path-analysis.md) ([#20](https://github.com/kubescape/designs-and-proposals/pull/20)), §8: converging attack tracks with the reachability graph is left as "a reasonable later discussion". This document covers that convergence.
@@ -11,7 +12,8 @@
   - [`shared-analysis-semantics`](./shared-analysis-semantics.md) ([#42](https://github.com/kubescape/designs-and-proposals/pull/42)) and [#15](https://github.com/kubescape/designs-and-proposals/pull/15): incomplete input must not produce a stronger answer.
   - [`fix-what-matters`](./fix-what-matters.md) ([#36](https://github.com/kubescape/designs-and-proposals/pull/36)): workload ranking. Not duplicated here.
   - kubescape/kubescape [#3944](https://github.com/kubescape/kubescape/pull/3944) (attackpath Phase 1, merged as `f3baa42e`) and [#4295](https://github.com/kubescape/kubescape/pull/4295) (merged follow-up, `512c1305`); [#4024](https://github.com/kubescape/kubescape/pull/4024), [#4025](https://github.com/kubescape/kubescape/pull/4025), [#4026](https://github.com/kubescape/kubescape/pull/4026), [#4027](https://github.com/kubescape/kubescape/pull/4027), [#4028](https://github.com/kubescape/kubescape/pull/4028) (attackpath Phases 2 to 6, open drafts).
-- **Code read at:** `kubescape/kubescape@e5f3b71c` (2026-12-01), `kubescape/regolibrary@5f8ae7e` (2026-12-01), `kubescape/designs-and-proposals@96e743c`. Nothing in this document was built or run inside Kubescape. The evaluator described here exists in our own codebase; [Appendix A](#appendix-a-how-the-claims-were-checked) lists what was checked and how.
+- **Implementation:** kubescape/kubescape [#6390](https://github.com/kubescape/kubescape/pull/6390), [#6393](https://github.com/kubescape/kubescape/pull/6393), [#6394](https://github.com/kubescape/kubescape/pull/6394), [#6396](https://github.com/kubescape/kubescape/pull/6396), and [#6404](https://github.com/kubescape/kubescape/pull/6404) are merged.
+- **Code read at:** the original analysis used `kubescape/kubescape@e5f3b71c`, `kubescape/regolibrary@5f8ae7e`, and `kubescape/designs-and-proposals@96e743c`. The Phase 4 follow-up was checked against `kubescape/kubescape@602b1c9a` on 2026-12-10.
 
 ## Summary
 
@@ -19,7 +21,7 @@
 - The `attackscenario` library evaluates **declarative scenarios**. Each step is a precondition over facts Kubescape already computes: posture control results, exposure, network reachability, RBAC, and workload identity. Each step and scenario evaluates to `TRUE`, `FALSE` or `UNKNOWN`.
 - `TRUE` records a configuration-supported chain. `executionVerified` remains `false`, and missing input maps to `UNKNOWN`.
 - Steps outside the cluster snapshot are marked explicitly (the [static-snapshot boundary](#static-snapshot-boundary), Phase 1B) and set the scenario ceiling to `UNKNOWN`.
-- Phase 1 is library-only. It has no CLI surface or new third-party dependency (`santhosh-tekuri/jsonschema/v6` and `gopkg.in/yaml.v3` are already direct dependencies) and uses only merged attackpath inputs.
+- Phases 1 to 3 are merged as a library-only stack. They add no CLI surface, collector, background observer or evaluator-owned Kubernetes API request. Phase 4 defines the user-facing integration.
 - The motivating path combines a namespace-scoped user who can create a custom resource, an operator that reads Secrets cluster-wide on that resource's behalf, and a resource field that sends data somewhere. A scenario with this shape led to a cross-namespace Secret exfiltration finding in an open-source operator, published as [GHSA-4rxw-9v2m-88g5](https://github.com/Hostzero-GmbH/keycloak-operator/security/advisories/GHSA-4rxw-9v2m-88g5) and fixed in `keycloak-operator` v0.13.1.
 
 ## Motivation
@@ -202,13 +204,149 @@ Each phase is its own PR, mergeable on its own, and links back to the section of
 
 | Phase | PR title | Repo | Depends on | Scope | Size target | User-visible |
 |---|---|---|---|---|---|---|
-| **0** | `proposal: declarative attack path scenarios over the static analyzers` | designs-and-proposals | – | This document | 1 file | No |
-| **1** | `feat(attackscenario): three-valued scenario evaluator (library only)` | kubescape | 0 agreed | Types, `v1alpha1` JSON Schema, Strong Kleene evaluation of `all` / `any` / `exclude`, bounded binding with `truncated`. Tested against an in-memory fact table only. | < 800 lines incl. tests | No |
-| **1B** | `feat(attackscenario): static-snapshot boundary and verdict ceiling` | kubescape | 1 | Snapshot / heuristic / external fact kinds, reserved `external.*` namespace, per-scenario ceiling, `not-collected` reason, and the `secret-read-via-operator` contract fixture. | < 400 lines incl. tests | No |
-| **2** | `feat(attackscenario): fact providers over attackpath, rbacgraph, exposure and networkpolicy` | kubescape | 1B | The six providers above. Each has a `TRUE`, `FALSE` and `UNKNOWN` fixture, including the analyzer's own uncertainty states (`RBACUnavailable`, `NetworkPolicyUnavailable`, nil `ExposureIndex`, `TokenUnknown`, ambiguous inputs). | < 800 lines incl. tests | No |
-| **3** | `feat(attackscenario): seed scenarios with golden tests` | kubescape | 2 | 3 scenarios whose snapshot facts all come from Phase 2 providers, including `secret-read-via-operator`. Golden output per verdict, and timings on a large fixture. | 3 scenarios | No |
-| **4** | `feat(attackscenario): <entry point> with json and pretty output` | kubescape | 3, [question C1](#c-user-facing-surface) answered | User-facing entry point. Summary counts of `TRUE`, `FALSE`, `UNKNOWN` and `truncated`. | – | Yes |
-| **5+** | `feat(attackscenario): <impact category> scenarios` | kubescape or regolibrary ([question A2](#a-placement)) | 4 | Further scenarios grouped by impact category. | ≤ 5 scenarios per PR | Yes |
+| **0** | [`proposal: declarative attack path scenarios over the static analyzers`](https://github.com/kubescape/designs-and-proposals/pull/49) | designs-and-proposals | – | This document. Merged. | 1 file | No |
+| **1** | [`feat(attackscenario): Phase 1 – bounded three-valued evaluator`](https://github.com/kubescape/kubescape/pull/6390) | kubescape | 0 | Bounded Strong Kleene evaluator and deterministic reports. Merged. | library + tests | No |
+| **1B** | [`feat(attackscenario): Phase 1B – static snapshot boundary and schema`](https://github.com/kubescape/kubescape/pull/6393) | kubescape | 1 | Strict schema, embedded definitions, certainty boundaries and verdict ceilings. Merged. | library + tests | No |
+| **2A** | [`feat(attackscenario): Phase 2A – normalize vulnerability observations`](https://github.com/kubescape/kubescape/pull/6394) | kubescape | 1B | Source-neutral, read-only vulnerability observations and evaluator budget hardening. Merged. | library + tests | No |
+| **2B** | [`feat(attackscenario): Phase 2B – adapt completed Kubescape scan sessions`](https://github.com/kubescape/kubescape/pull/6396) | kubescape | 2A | Read-only providers over completed Kubescape scan sessions. Merged. | adapters + tests | No |
+| **3** | [`feat(attackscenario): Phase 3 – embed reviewed seed scenarios`](https://github.com/kubescape/kubescape/pull/6404) | kubescape | 2B | Three embedded scenarios with golden verdict fixtures. Merged. | 3 scenarios | No |
+| **4A** | `feat(attackscenario): add the attack-scenario scan view` | kubescape | 3, this follow-up agreed | Evaluate once from the completed scan session; pretty, verbose and versioned JSON output. | focused CLI integration | Yes |
+| **4B** | `feat(attackscenario): adapt CLI image findings` | kubescape | 4A | Adapt already-produced image findings into `VulnerabilitySource`; no registry request from `attackscenario`. | focused producer | Yes |
+| **4C** | `feat(attackscenario): in-cluster evaluation and publication` | operator or agreed component | 4A, ownership agreed | Choose the existing trigger and a versioned report destination; define partial-source and retry semantics. | separate contract | Yes |
+| **5+** | `feat(attackscenario): <impact category> scenarios` | kubescape initially; regolibrary migration requires a later decision | 4A | Further scenarios grouped by impact category. | ≤ 5 scenarios per PR | Yes |
+
+## Phase 4 follow-up: existing scan-result view
+
+### Meeting context and selected surface
+
+The December 8, 2026 community-meeting demo used a temporary `--seek` flag to
+make the proposed behavior easy to see. Maintainer feedback was to reuse the
+existing scan-result view selection instead of adding a separate top-level
+concept. Phase 4 therefore adds an `attack-scenario` value alongside the
+existing `resource`, `control`, `security` and `namespace` values:
+
+```console
+kubescape scan --view=attack-scenario
+kubescape scan --view=attack-scenario --verbose
+kubescape scan --view=attack-scenario --format=json
+```
+
+The default `kubescape scan` behavior and all existing views remain unchanged.
+This is a presentation and orchestration layer over one completed posture scan,
+not a second scan or an active attack-path execution.
+
+### Data flow and timing
+
+```text
+completed Kubescape posture scan and analyzers
+        |
+        | immutable completed-session inputs and coverage
+        v
+core/pkg/attackscenario KubescapeRuntime
+        |
+        | reviewed embedded definitions
+        v
+bounded ScenarioReport (TRUE / FALSE / UNKNOWN)
+        |
+        +--> concise pretty view
+        +--> bounded verbose reasons
+        `--> kubescape.attackscenario-report.v1alpha1 JSON
+```
+
+Evaluation runs once after analyzer results and collection coverage are final,
+and before output-only posture filters can mutate what ordinary printers see.
+All attack-scenario renderers receive the same evaluated report. The integration
+performs no additional Kubernetes API call, registry request, active probe,
+exploit, or execution verification. `executionVerified` remains `false`.
+
+### Concise scenario state
+
+The evaluator's per-binding verdicts do not change. The concise view needs one
+state per scenario when several bound candidates exist. The proposed display
+aggregation is:
+
+1. `TRUE` when at least one evaluated binding is `TRUE`. At scenario-row level,
+   this means at least one declared path is supported by the snapshot; it does
+   not claim that every candidate is proven.
+2. Otherwise `UNKNOWN` when any binding is `UNKNOWN` or truncated, or when the
+   report records a coverage gap or an omitted scenario result.
+3. Otherwise `FALSE` only when at least one binding was evaluated, coverage is
+   complete and every result is `FALSE`.
+4. A scenario with no result is `UNKNOWN`, never `FALSE`.
+
+This is a display rule only. Versioned JSON preserves each bounded binding
+result and the structured coverage metadata.
+
+### Output and privacy boundary
+
+The default view prints scenario state and binding counts for `TRUE`, `UNKNOWN`
+and `FALSE`, plus coverage gaps, omitted results and total results. `--verbose`
+adds bounded bindings and authored step reasons. It does not print raw Secret
+values, ServiceAccount tokens or unrestricted evidence objects. The first
+implementation should cap terminal details at 100 candidate results and 1,024
+bytes of formatted bindings per result; JSON remains the complete
+evaluator-bounded report.
+
+`--hide` redacts bindings, step details and coverage-gap details without
+mutating the evaluated report. Encryption, remote submission and notification
+need their own report-envelope contracts and are not inferred from the posture
+report path.
+
+### Initial compatibility boundary
+
+The first user-visible PR supports only combinations whose semantics are
+defined. Unsupported combinations fail during CLI validation with an
+actionable error; they do not silently ignore the view or emit a posture report.
+
+| Invocation or option | Initial behavior |
+|---|---|
+| root cluster `kubescape scan` | supported |
+| local inputs | maintainer decision: explicit `UNKNOWN` for unavailable cluster facts, or cluster-only initially |
+| `--format=pretty-printer`, `--format=json`, `--verbose`, `--hide` | supported with the bounds above |
+| `scan framework`, `scan control`, `scan workload` | rejected until restricted-scope scenario semantics are defined |
+| `--scan-images` | rejected in 4A; enabled only after the Phase 4B producer is integrated |
+| `--submit`, `--notify`, `--encrypt` | rejected until a ScenarioReport destination/envelope is defined |
+| scan contracts, posture exit gates and filters | rejected until scenario-specific semantics are defined |
+| multi-context/fleet, `--dry-run`, `--watch` | rejected until completed-session and aggregation semantics are defined |
+| `--print-attack-tree` | rejected with this view; attack tracks remain a separate feature |
+| SARIF, HTML, JUnit, CSV and other formats | rejected until their scenario mapping is reviewed |
+
+### Phase 4 review split
+
+Phase 4A adds the selected view, evaluates the three reviewed seeds once from
+the completed unfiltered session, renders pretty/verbose/JSON, applies the
+fail-closed display aggregation, and rejects undefined combinations.
+
+Phase 4B adapts already-produced combined CLI image findings into the merged
+`VulnerabilitySource` interface. It preserves source completeness and workload
+identity matching. `attackscenario` itself still performs no registry request.
+
+Phase 4C is a separate in-cluster contract. Maintainers select the existing
+component that invokes evaluation after required observations are complete and
+the destination that stores or exposes versioned ScenarioReports. This phase
+also defines partial-source and retry behavior; it does not add a second
+collector or duplicate analyzer logic.
+
+### Validation required for Phase 4A
+
+Phase 4A includes same-command, same-input before/after evidence against current
+`master`; unit tests for aggregation, omitted scenarios and coverage gaps; a
+test proving all renderers share one evaluated report; tests for each rejected
+CLI combination; UTF-8-safe presentation limits; JSON round-trip and redaction
+non-mutation tests; the existing evaluator and seed golden tests; and a benign
+cluster scan proving the default `kubescape scan` output is unchanged. The PR
+must also pass `go test`, `go vet`, `git diff --check`, cross-platform CI and
+DCO.
+
+### Remaining decisions
+
+1. Is the concise aggregation above acceptable, especially the meaning of a
+   scenario row with one `TRUE` binding and other incomplete candidates?
+2. Should 4A accept local inputs and return explicit `UNKNOWN`, or be
+   cluster-only initially? Is pretty plus versioned JSON the correct first
+   format boundary?
+3. Is the 4A/4B/4C split acceptable, and which existing in-cluster component
+   and destination should own evaluation and publication?
 
 ## Reliability bar
 
@@ -237,22 +375,34 @@ Each phase is its own PR, mergeable on its own, and links back to the section of
 
 ### A. Placement
 
-1. **Package location.** `core/pkg/attackscenario` as a sibling of `attackpath`, or a subpackage `core/pkg/attackpath/scenario`?
-2. **Where scenario files live.** Embedded in `kubescape` (`go:embed`) for Phases 3 to 5, or in `regolibrary` next to `attack-tracks/` and released the same way?
+Resolved for the merged stack. The package lives at `core/pkg/attackscenario`
+as a sibling of `attackpath`, and the reviewed seed definitions are embedded in
+`kubescape`. A later proposal may move distribution to `regolibrary`; Phase 4
+does not require that migration.
 
 ### B. Semantics
 
-1. **Heuristic facts.** "O reconciles K" is inferred from `watch` permission. Should heuristic facts be allowed to return `TRUE` when corroborated by a second snapshot fact, or must they always stay `UNKNOWN`?
-2. **External facts upstream.** Should upstream scenarios accept a reserved `external.*` namespace, or contain only snapshot facts and leave external steps to downstream definitions?
+Resolved by the merged static-snapshot contract. `heuristic.*` and `external.*`
+facts are explicit definition boundaries and impose the applicable certainty
+ceiling. Missing, partial, heuristic-only or external evidence cannot be
+promoted into a stronger verdict.
 
 ### C. User-facing surface
 
-1. **Entry point.** An MCP tool next to the existing analyzer tools in `cmd/mcpserver`, a flag on `kubescape scan attack-paths` once that command exists, or a separate subcommand?
-2. **Custom scenarios.** Should users be able to load their own scenario files in Phase 4, and if so, should their results be labelled as unreviewed definitions?
+The entry-point question was resolved after the December 8 community-meeting
+demo: Phase 4 extends the existing `--view` selector with `attack-scenario`
+instead of keeping the demo-only `--seek` flag or adding a new top-level
+subcommand. The remaining product-contract decisions are listed in
+[the Phase 4 follow-up](#remaining-decisions).
+
+Custom user-supplied scenario files remain outside Phase 4A. Their trust label,
+loader boundary and distribution model require a later proposal.
 
 ### D. Process
 
-1. **Library before caller.** Can Phases 1 to 3 land before a user-facing caller, or should Phases 1 to 4 stay in one branch until the entry point is agreed?
+Resolved. Phases 1 to 3 landed independently as library-only PRs before the
+user-facing caller. Phase 4 follows from the merged stack and this design
+follow-up.
 
 ## Future work
 
