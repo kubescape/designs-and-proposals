@@ -212,7 +212,7 @@ Each phase is its own PR, mergeable on its own, and links back to the section of
 | **3** | [`feat(attackscenario): Phase 3 – embed reviewed seed scenarios`](https://github.com/kubescape/kubescape/pull/6404) | kubescape | 2B | Three embedded scenarios with golden verdict fixtures. Merged. | 3 scenarios | No |
 | **4A** | `feat(attackscenario): add the attack-scenario scan view` | kubescape | 3, this follow-up agreed | Evaluate once from the completed scan session; pretty, verbose and versioned JSON output. | focused CLI integration | Yes |
 | **4B** | `feat(attackscenario): adapt CLI image findings` | kubescape | 4A | Adapt already-produced image findings into `VulnerabilitySource`; no registry request from `attackscenario`. | focused producer | Yes |
-| **4C** | `feat(attackscenario): in-cluster evaluation and publication` | operator or agreed component | 4A, ownership agreed | Choose the existing trigger and a versioned report destination; define partial-source and retry semantics. | separate contract | Yes |
+| **4C** | `feat(attackscenario): in-cluster evaluation and publication` | kubescape, operator and storage | 4A, 4B | Evaluate in the kubescape microservice, orchestrate from operator and publish a versioned storage API resource; define partial-source and retry semantics. | separate contract | Yes |
 | **5+** | `feat(attackscenario): <impact category> scenarios` | kubescape initially; regolibrary migration requires a later decision | 4A | Further scenarios grouped by impact category. | ≤ 5 scenarios per PR | Yes |
 
 ## Phase 4 follow-up: existing scan-result view
@@ -268,14 +268,20 @@ aggregation is:
 1. `TRUE` when at least one evaluated binding is `TRUE`. At scenario-row level,
    this means at least one declared path is supported by the snapshot; it does
    not claim that every candidate is proven.
-2. Otherwise `UNKNOWN` when any binding is `UNKNOWN` or truncated, or when the
-   report records a coverage gap or an omitted scenario result.
-3. Otherwise `FALSE` only when at least one binding was evaluated, coverage is
-   complete and every result is `FALSE`.
+2. Otherwise `UNKNOWN` when any binding is `UNKNOWN` or truncated, when a
+   `CoverageGap` names that scenario, when that scenario is in
+   `OmittedScenarios`, or when the report contains an unscoped/global gap whose
+   `Scenario` is empty. A gap attributed to another scenario does not change
+   this row.
+3. Otherwise `FALSE` only when at least one binding was evaluated, coverage for
+   that scenario is complete, no global gap applies and every result is
+   `FALSE`.
 4. A scenario with no result is `UNKNOWN`, never `FALSE`.
 
-This is a display rule only. Versioned JSON preserves each bounded binding
-result and the structured coverage metadata.
+This is a display rule only. A `TRUE` row still displays its `TRUE`, `UNKNOWN`
+and `FALSE` binding counts and its partial, truncated or coverage-gap state, so
+the existential result does not hide incomplete candidates. Versioned JSON
+preserves each bounded binding result and the structured coverage metadata.
 
 ### Output and privacy boundary
 
@@ -287,10 +293,15 @@ implementation should cap terminal details at 100 candidate results and 1,024
 bytes of formatted bindings per result; JSON remains the complete
 evaluator-bounded report.
 
-`--hide` redacts bindings, step details and coverage-gap details without
-mutating the evaluated report. Encryption, remote submission and notification
-need their own report-envelope contracts and are not inferred from the posture
-report path.
+Evaluation runs on the completed session with its real resource identities,
+before `anonymizer.Apply()` mutates `OPASessionObj`. `--hide` then creates a
+redacted render-only report copy for every selected renderer, including JSON;
+it redacts bindings, step details and coverage-gap details without mutating the
+evaluated report. Phase 4A omits `inputDigest` and `contextDigest` under
+`--hide` rather than retaining digests of unredacted identities or recomputing
+them from pseudonyms. Encryption, remote submission and notification need their
+own report-envelope contracts and are not inferred from the posture report
+path.
 
 ### Initial compatibility boundary
 
@@ -301,15 +312,30 @@ actionable error; they do not silently ignore the view or emit a posture report.
 | Invocation or option | Initial behavior |
 |---|---|
 | root cluster `kubescape scan` | supported |
-| local inputs | maintainer decision: explicit `UNKNOWN` for unavailable cluster facts, or cluster-only initially |
-| `--format=pretty-printer`, `--format=json`, `--verbose`, `--hide` | supported with the bounds above |
+| local file, directory and Git inputs | rejected in 4A; completed collection status is unavailable and every provider would otherwise return `UNKNOWN` |
+| `--format=pretty-printer`, `--format=json`, `--verbose`, `--hide` | supported with the bounds above; JSON is `kubescape.attackscenario-report.v1alpha1`, not `PostureReport` |
+| combined `--format=pretty-printer,json` with `-o` / `--output` | supported; both renderers receive the same single evaluated report |
+| explicitly supplied `--format-version` | rejected; `ScenarioReport` is self-versioned |
 | `scan framework`, `scan control`, `scan workload` | rejected until restricted-scope scenario semantics are defined |
 | `--scan-images` | rejected in 4A; enabled only after the Phase 4B producer is integrated |
 | `--submit`, `--notify`, `--encrypt` | rejected until a ScenarioReport destination/envelope is defined |
-| scan contracts, posture exit gates and filters | rejected until scenario-specific semantics are defined |
+| `--include-namespaces`, `--exclude-namespaces`, `--min-severity`, `--max-severity`, `--exceptions`, `--omit-raw-resources` | rejected; these can remove evidence or change completeness |
+| `--compliance-threshold`, `--severity-threshold`, `--fail-threshold`, `--scan-contract`, `--fail-coverage-below`, `--fail-on-degraded-config` | rejected until scenario-specific gate semantics are defined |
 | multi-context/fleet, `--dry-run`, `--watch` | rejected until completed-session and aggregation semantics are defined |
 | `--print-attack-tree` | rejected with this view; attack tracks remain a separate feature |
 | SARIF, HTML, JUnit, CSV and other formats | rejected until their scenario mapping is reviewed |
+
+Phase 4A is reporting-only. A completed evaluation exits `0` regardless of
+whether the report contains `TRUE` or `UNKNOWN` verdicts. Validation, collection,
+evaluation preparation and rendering errors remain non-zero. A later proposal
+may define scenario-specific exit gates.
+
+Phase 4A does not assert `RuntimeInputs.PodInventoryComplete`. A successful Pod
+LIST alone does not prove that the completed session retained controller-owned
+Pods, so `network.reaches` remains `UNAVAILABLE` with
+`pod_inventory_completeness_unverified` and dependent steps remain `UNKNOWN`.
+Setting this input to `true` requires a separately tested root-scan retention
+guarantee; it is not inferred from a non-empty Pod subset.
 
 ### Phase 4 review split
 
@@ -321,11 +347,19 @@ Phase 4B adapts already-produced combined CLI image findings into the merged
 `VulnerabilitySource` interface. It preserves source completeness and workload
 identity matching. `attackscenario` itself still performs no registry request.
 
-Phase 4C is a separate in-cluster contract. Maintainers select the existing
-component that invokes evaluation after required observations are complete and
-the destination that stores or exposes versioned ScenarioReports. This phase
-also defines partial-source and retry behavior; it does not add a second
-collector or duplicate analyzer logic.
+Phase 4C is a separate in-cluster contract. The in-cluster `kubescape`
+microservice evaluates after required observations are complete because it
+already owns `OPASessionObj`, the static analyzers and `core/pkg/attackscenario`.
+`kubescape/operator` owns the trigger and orchestration alongside its existing
+posture and vulnerability scan handlers, and supplies or references already
+stored `VulnerabilityManifest` objects for `VulnerabilitySource`.
+`kubescape/storage` publishes the versioned result as an API resource under
+`spdx.softwarecomposition.kubescape.io`, next to
+`ConfigurationScanSummary` and `VulnerabilitySummary`, so users can query it
+with `kubectl`. The exact Kind and API version are fixed in the Phase 4C
+contract. This phase also defines authorization, partial-source, retry,
+retention, size and version-skew behavior; it does not add a second collector or
+duplicate analyzer logic.
 
 ### Validation required for Phase 4A
 
@@ -338,15 +372,15 @@ cluster scan proving the default `kubescape scan` output is unchanged. The PR
 must also pass `go test`, `go vet`, `git diff --check`, cross-platform CI and
 DCO.
 
-### Remaining decisions
+### Decisions resolved by review
 
-1. Is the concise aggregation above acceptable, especially the meaning of a
-   scenario row with one `TRUE` binding and other incomplete candidates?
-2. Should 4A accept local inputs and return explicit `UNKNOWN`, or be
-   cluster-only initially? Is pretty plus versioned JSON the correct first
-   format boundary?
-3. Is the 4A/4B/4C split acceptable, and which existing in-cluster component
-   and destination should own evaluation and publication?
+1. Concise aggregation is existential: one `TRUE` binding makes the row
+   `TRUE`, while counts and incompleteness indicators remain visible.
+2. Phase 4A is cluster-only. Its first formats are bounded pretty/verbose output
+   and the self-versioned JSON ScenarioReport.
+3. The 4A/4B/4C split is retained. Phase 4C uses the in-cluster `kubescape`
+   microservice for evaluation, `operator` for orchestration and `storage` for
+   the versioned Kubernetes API resource.
 
 ## Reliability bar
 
@@ -360,7 +394,10 @@ DCO.
 
 - Scenario files are schema-validated, size-limited data (the same 32 MiB bound `core/pkg/ruledir` uses). The loader accepts no executable code or network operations.
 - The evaluator reads the scanner's existing collection. Results include object identities and schema paths; Secret values are excluded.
-- Binding is the main cost. Variables are bound from indexed provider outputs, and the caps keep large clusters bounded. We will publish timings on a large fixture with Phase 3.
+- Binding is the main cost. Variables are bound from indexed provider outputs,
+  and the caps keep large clusters bounded. Phase 3 published a focused runtime
+  benchmark in [kubescape#6404](https://github.com/kubescape/kubescape/pull/6404);
+  Phase 4A adds completed-scan timing and output measurements for its CLI path.
 
 ## Alternatives considered
 
@@ -421,4 +458,4 @@ follow-up.
 | `rbacgraph`, `exposure`, `networkpolicy` APIs | Read `rbacgraph/closure.go`, `rbacgraph/index.go`, `exposure/index.go`, `networkpolicy/reachability.go` and `attackpath/inputs.go` at `e5f3b71c`. |
 | [#20](https://github.com/kubescape/designs-and-proposals/pull/20) §3.5, §7 and §8 wording | `proposals/attack-path-analysis.md` at `designs-and-proposals@96e743c`. |
 | keycloak-operator issue and fix | Read commit `cac0a49` and the `SECURITY.md` section it adds; the chart's ClusterRole grants `get`/`list` on `secrets`. Severity and credits are not restated here; see the advisory. |
-| The scenario evaluator and verdict semantics | Our own implementation; upstream execution pending. |
+| The scenario evaluator and verdict semantics | Implemented and merged through [#6390](https://github.com/kubescape/kubescape/pull/6390), [#6393](https://github.com/kubescape/kubescape/pull/6393), [#6394](https://github.com/kubescape/kubescape/pull/6394), [#6396](https://github.com/kubescape/kubescape/pull/6396) and [#6404](https://github.com/kubescape/kubescape/pull/6404), with package tests, golden fixtures and focused benchmarks on the merged stack. |
