@@ -19,7 +19,7 @@
 - The risky overrides sit on those remote charts: 351 apps in 29 repos set at least one risky value (privileged, host namespaces, root user, writable root filesystem, hostPath, added capabilities, NodePort or LoadBalancer and similar).
 - Three real repos show wrong results today (GOV.UK, a homelab Flux repo, a Flux repo with namespace-less workloads).
 
-So reading only charts already in the repo would change almost nothing, and #4009 rules out fetching during a scan. The design keeps the scanner offline and lets the user hand it charts they pulled themselves (`--helm-chart-dir`). Adding a GitOps object can't remove an existing finding, because everything the pass produces is added next to what is scanned today (section 7.6).
+So reading only charts already in the repo would change almost nothing, and #4009 rules out fetching during a scan. The design keeps the scanner offline and lets the user hand it charts they pulled themselves (`--helm-chart-dir`), each with a record of the source it came from, so a chart is only used for an owner that names that source. Adding a GitOps object can't remove an existing finding, because everything the pass produces is added next to what is scanned today (section 7.6).
 
 **What argues against it.** User demand is weak: nobody has asked for this in Kubescape or in any other scanner I checked (section 3.3). I shared the idea with a maintainer on Slack, who was positive and suggested adding the `fix` part. Section 12 keeps a smaller fallback in case the design review goes the other way.
 
@@ -157,8 +157,8 @@ No existing proposal covers GitOps objects. This one is complementary to the one
 ### Goals
 
 1. With `--gitops`, every Argo CD Application with a Helm source and every Flux HelmRelease is rendered with its own values, release name and namespace, when its chart is available offline.
-2. Charts are available offline if they're in the repo or in a directory passed with `--helm-chart-dir`. The same directories also fill in missing subchart dependencies, with or without `--gitops`.
-3. Namespaced objects get the namespace Argo CD or Flux would give them.
+2. Charts are available offline if they're in the repo or in a directory passed with `--helm-chart-dir` with a record of the source they came from. A chart is only used for an owner (or a dependency) that names that same source. The same directories also fill in missing subchart dependencies, with or without `--gitops`.
+3. Namespaced objects get the namespace Argo CD or Flux would give them. Objects whose scope can't be worked out offline are left as rendered and marked partial, never guessed.
 4. Nothing is hidden: the default render stays, owner renders are added, and every owner that can't be rendered is listed with the reason and the `helm pull` command that would fix it.
 5. The GitOps pass and `--helm-chart-dir` add no network access and no writes. Existing Kustomize remote fetches are unchanged (section 4, item 12).
 6. Without the flags, output is unchanged (the same as upstream once timestamps, report IDs and result ordering are normalised).
@@ -209,23 +209,43 @@ Owners come from Kustomize build outputs and from plain files no build consumed.
    - Flux: `chart.spec.chart: ./path` with a `GitRepository` whose URL matches the same way.
    - If the repo has no git remote, the owner is assumed to point at this repo and the render is marked partial with that reason.
    - Paths go through `pathcontainment.ResolveContainedPath` against the repo root.
-2. **A chart directory.**
-   - Argo CD: `chart` and `targetRevision`.
-   - Flux: `chart.spec.chart` and `chart.spec.version` from a HelmRepository, or the last path element of an `OCIRepository` URL and its tag.
-   - Matched against the `Chart.yaml` name and version of every chart under the `--helm-chart-dir` directories. Version ranges pick the highest match. Two different charts with the same name and version is an error for that owner, not a guess.
+2. **A chart directory, matched on its source.** A name and version alone can't show that a pulled chart is the one the owner names: two repositories can both publish `app` 1.0 with different templates. If only the wrong one is supplied, a name match would render it and report it as the owner's chart. So every chart under `--helm-chart-dir` must be listed in a record file at the root of that directory, `kubescape-charts.yaml`, that says where it came from:
+
+   ```yaml
+   charts:
+     - repo: https://stefanprodan.github.io/podinfo   # HelmRepository / Argo CD repoURL
+       chart: podinfo
+       version: 6.7.1
+       path: podinfo                                   # relative to this file
+     - repo: oci://ghcr.io/stefanprodan/charts/podinfo  # OCIRepository URL; chart name is its last path element
+       version: 6.7.1
+       digest: sha256:...                              # only needed when the owner pins one
+       path: podinfo-oci
+   ```
+
+   - The owner's source is the key:
+     - Argo CD: `repoURL`, `chart` and `targetRevision`.
+     - Flux HelmRepository: `spec.url`, `chart.spec.chart` and `chart.spec.version`.
+     - Flux `OCIRepository`: `spec.url` and the tag, semver or digest in `spec.ref`.
+   - URLs are compared after the same normalisation as git remotes. Version ranges pick the highest version among records with the same repo and chart.
+   - The chart at `path` must have the recorded name and version in its `Chart.yaml`, or the record is rejected.
+   - If the owner pins a digest, the record must carry the same digest, or the owner is not rendered. Kubescape can't check the content against the registry offline, so the record is the user's statement of what they pulled, like any other CI input (section 8).
+   - **No record for the owner's source means not rendered**, with the reason "no chart from <repo> in --helm-chart-dir", even when a chart with the same name and version from another source is there. Two records for one source, chart and version that point at different content are an error for that owner, not a guess.
+   - Charts without a record are never used. The CI recipe in the docs writes the record next to each `helm pull`, and the summary prints both.
 3. **Otherwise not rendered.** The summary lists the owner, the reason, and the command to fix it (illustrative output):
 
    ```text
    Not rendered (2):
-     clusters/prod/podinfo.yaml  HelmRelease podinfo/podinfo: chart podinfo 6.7.x is not in the repo or in --helm-chart-dir
+     clusters/prod/podinfo.yaml  HelmRelease podinfo/podinfo: no chart podinfo 6.7.x from https://stefanprodan.github.io/podinfo in --helm-chart-dir
        helm pull podinfo --repo https://stefanprodan.github.io/podinfo --version 6.7.x --untar -d <dir>
+       and add {repo: https://stefanprodan.github.io/podinfo, chart: podinfo, version: <pulled>, path: podinfo} to <dir>/kubescape-charts.yaml
    ```
 
 Source objects (`GitRepository`, `HelmRepository`, `OCIRepository`) and ConfigMaps are looked up in the owner's own build output first, then in parent directories up to the repo root; the nearest match wins. This covers the usual Flux layout, where sources live in `clusters/<env>/flux-system` and apps in `apps/`. Copies of one name that disagree make the render partial with a reason, rather than picking one.
 
 Directories passed with `--helm-chart-dir` are excluded from the default Helm pass, even when they sit under the scan root, so pulled charts aren't scanned with their defaults. The CI recipe in the docs pulls outside the workspace anyway.
 
-The same chart directories also fill in missing subchart dependencies for **every** chart in the scan, matched by name and version from `Chart.yaml`. That helps without `--gitops`: 60% of in-repo charts in the survey have unvendored dependencies.
+The same chart directories also fill in missing subchart dependencies for **every** chart in the scan, matched the same way on the dependency's `repository`, `name` and `version` from `Chart.yaml`. Dependencies with an `@alias` repository, or with no matching record, stay missing as they are today. That helps without `--gitops`: 60% of in-repo charts in the survey have unvendored dependencies.
 
 ### 7.4 Values
 
@@ -253,13 +273,19 @@ Edge rules, also from the code:
 | `.Release.Namespace` and namespace for namespaced objects without one | `helm.namespace`, else `destination.namespace` | `spec.targetNamespace`, else `metadata.namespace` (`storageNamespace` doesn't matter) |
 | CRDs in `crds/` | rendered unless `helm.skipCrds` | not part of the render (applied separately) |
 
-To tell namespaced from cluster-scoped kinds offline, `core/pkg/gitops` keeps a static list of built-in cluster-scoped kinds. `IsResourceInNamespaceScope` in k8s-interface takes resource names, not kinds, and a static list is enough for v1.
+**Scope.** The namespace above is only added to namespaced objects, so the pass has to know each object's scope offline, the way the controller learns it from the cluster's discovery API. A list of built-in kinds can't do that for custom resources: a chart that installs a cluster-scoped custom resource would otherwise get the release namespace, unlike the deployed object, and namespace-based controls, exclusions and exceptions would then see the wrong thing. Scope is looked up by API group and kind, never by kind alone:
+
+- **Built-in groups** (core and the `*.k8s.io` groups client-go knows): a static table in `core/pkg/gitops`. `IsResourceInNamespaceScope` in k8s-interface takes resource names, not kinds, so it can't be used directly.
+- **Custom resources:** `spec.scope` of the CRD with the same `spec.group` and `spec.names.kind`, looked for in this order: the chart's own `crds/` directory and CRD templates, its subcharts (including ones filled from `--helm-chart-dir`), then CRDs anywhere else in the scan (other renders and plain manifests). CRDs are read for scope even when they aren't part of the render (Flux, or Argo CD with `skipCrds`).
+- **Unknown:** no CRD for the group and kind is found, or two CRDs disagree. The object is kept exactly as rendered, with no namespace added, and the owner render is marked partial with "scope unknown for <group>/<kind>". Because no namespace is guessed, namespace-based exclusions and exceptions can't match it by accident. A bundled table of common third-party CRDs could shrink this case later, but isn't part of v1.
+
+The same lookup decides which objects get a namespace copy for Kustomize-based apps below; objects of unknown scope get no copy and the reason is listed.
 
 Helm v3, which Kubescape vendors (`helm.sh/helm/v3 v3.22.1`), reports Kubernetes v1.20 by default, so some charts emit removed APIs. Argo CD and Flux render with Helm 4 and the real cluster version. For owner renders without `--kube-version`, the prototype uses the newest Kubernetes minor Kubescape vendors (v1.37), unless the chart's `kubeVersion` constraint says otherwise. Default renders keep today's rule: the newest version the chart's `kubeVersion` allows, else v1.20 (open question 4).
 
 Global `--values`/`--set` flags are not applied to owner renders. They describe one chart for the whole scan, and mixing them into an owner's values would change what that owner deploys.
 
-**Namespace for Kustomize-based apps.** For a Flux `Kustomization` with `targetNamespace`, or an Argo CD Application with a Kustomize or plain-directory source, the pass finds that owner's objects in the existing outputs (by source folder) and **adds** a copy of each namespaced object that has none, with the owner's namespace and a discriminator (7.6). The original object keeps its ID and its findings; nothing loaded by an earlier pass is changed. It doesn't rebuild anything. If the owner also has patches, images, prefix or substitution, the copy is marked partial ("namespace applied, Kustomize edits not applied").
+**Namespace for Kustomize-based apps.** For a Flux `Kustomization` with `targetNamespace`, or an Argo CD Application with a Kustomize or plain-directory source, the pass finds that owner's objects in the existing outputs (by source folder) and **adds** a copy of each object that is namespaced (by the scope lookup above) and has none, with the owner's namespace and a discriminator (7.6). The original object keeps its ID and its findings; nothing loaded by an earlier pass is changed. It doesn't rebuild anything. If the owner also has patches, images, prefix or substitution, the copy is marked partial ("namespace applied, Kustomize edits not applied").
 
 ### 7.6 Additive renders and identity
 
@@ -310,7 +336,7 @@ Default renders keep today's behaviour (suggestions against the chart's `values.
 ## 8. Security and trust
 
 - **No new network access.** The GitOps pass reads the repo and the `--helm-chart-dir` directories, nothing else. Owner renders never run Kustomize, so no remote bases or `helmCharts.repo` are involved. Existing Kustomize remote fetches are unchanged and get their own issue (section 4, item 12). A test with a local HTTP server checks that dependency filling never connects (0 hits in the prototype); the GitOps pass gets the same test in phase 2.
-- **Chart directories are trusted input.** They come from the user's CI, not from the pull request. If CI builds its pull list from the PR's own HelmReleases, a PR can make CI fetch any chart. Flux would fetch the same thing on merge. The docs will recommend pinning versions or digests and building the list from the base branch.
+- **Chart directories are trusted input.** They come from the user's CI, not from the pull request. If CI builds its pull list from the PR's own HelmReleases, a PR can make CI fetch any chart. Flux would fetch the same thing on merge. The docs will recommend pinning versions or digests and building the list from the base branch. Each chart is tied to its source by the record file (7.3), so a chart pulled for one owner can't be used for an owner that names a different source.
 - **Paths.** Every path from a GitOps object (`path`, `valueFiles`, `fileParameters`, local chart paths) goes through `pathcontainment.ResolveContainedPath` before any read. Symlink escapes are rejected. `fix` writes go through the same containment checks as other fixes.
 - **Bounded work.** Existing file size limits apply. Owners per scan and renders per chart are capped (defaults 1,000 and 50); anything over the cap is listed as not rendered. The Helm engine can't be cancelled mid-render, so the caps carry the weight.
 - **Adding GitOps objects can't hide findings** (7.6).
@@ -338,20 +364,25 @@ Useful on its own, even if nothing else lands.
 - `core/cautils/helmchartindex.go` (new):
 
   ```go
+  // One entry per chart listed in a kubescape-charts.yaml record (7.3).
   type HelmChartIndexEntry struct {
+      Repo    string // normalised source URL from the record
       Name    string
       Version string
+      Digest  string // from the record, empty unless the owner pins one
       Path    string // chart directory or .tgz archive
       Root    string // the --helm-chart-dir it was found under
   }
 
   var (
-      ErrHelmChartNotInDirectories = errors.New("chart is not in the --helm-chart-dir directories")
-      ErrHelmChartAmbiguous        = errors.New("two different charts in the --helm-chart-dir directories have this name and version")
+      ErrHelmChartNotInDirectories = errors.New("no chart from this source in the --helm-chart-dir directories")
+      ErrHelmChartAmbiguous        = errors.New("two different charts in the --helm-chart-dir directories have this source, name and version")
+      ErrHelmChartRecordMismatch   = errors.New("the chart's Chart.yaml doesn't match its kubescape-charts.yaml record")
+      ErrHelmChartDigestMismatch   = errors.New("the owner pins a digest the record doesn't carry")
   )
 
   func NewHelmChartIndex(dirs []string) (*HelmChartIndex, error)
-  func (i *HelmChartIndex) Lookup(name, constraint string) (HelmChartIndexEntry, error)
+  func (i *HelmChartIndex) Lookup(repo, name, constraint, digest string) (HelmChartIndexEntry, error)
   func (i *HelmChartIndex) Load(e HelmChartIndexEntry) (*HelmChart, error)
   func (i *HelmChartIndex) FillMissingDependencies(hc *HelmChart)
   func (i *HelmChartIndex) Len() int
@@ -375,8 +406,9 @@ Useful on its own, even if nothing else lands.
 
   Built on `GetWorkloadsWithCapabilities` (`helmchart.go:277`) and `copyChartTree` (`:166`). It never writes into the caller's maps.
 - `ScanInfo.HelmChartDirs []string` and the `--helm-chart-dir` flag (repeatable) in `cmd/scan/scan.go`; `HelmValueOptions.ChartIndex` so the Helm pass fills dependencies.
-- **Tests:** `TestHelmChartIndexLookup`, `TestHelmChartIndexAmbiguousVersion`, `TestHelmChartIndexMissingDirectory`, `TestHelmChartDirFillsMissingDependenciesWithoutNetwork`, `TestRenderChartWithValues` (base replace, layers, release, capabilities, subchart conditions), `TestRenderChartWithValuesDoesNotWriteIntoLayers`, `TestRenderChartWithValuesKeepsTemplatePaths`, `TestRenderChartWithValuesIncludeCRDs`.
-- **Exit:** wrapper charts with pulled dependencies render fully; the no-network test passes; output without the flag is unchanged.
+- **Tests:** `TestHelmChartIndexLookup`, `TestHelmChartIndexAmbiguousVersion`, `TestHelmChartIndexMissingDirectory`, `TestHelmChartIndexSameNameVersionTwoSources`, `TestHelmChartIndexOnlyWrongSourceSupplied`, `TestHelmChartIndexUnrecordedChartIgnored`, `TestHelmChartIndexRecordMismatch`, `TestHelmChartIndexDigestMismatch`, `TestHelmChartDirFillsMissingDependenciesWithoutNetwork`, `TestHelmChartDirDependencyFromOtherSourceNotUsed`, `TestRenderChartWithValues` (base replace, layers, release, capabilities, subchart conditions), `TestRenderChartWithValuesDoesNotWriteIntoLayers`, `TestRenderChartWithValuesKeepsTemplatePaths`, `TestRenderChartWithValuesIncludeCRDs`.
+- **Not built yet:** the record file. The prototype matches on name and version only, which is the gap 7.3 now closes.
+- **Exit:** wrapper charts with pulled dependencies render fully; a chart with the right name and version from the wrong source is never used; the no-network test passes; output without the flag is unchanged.
 
 ### 10.2 Phase 2: opa-utils fields and `--gitops` (weeks 4-7, about 220 lines in opa-utils, 3,500 in kubescape)
 
@@ -476,7 +508,19 @@ Tests: `TestDiscriminator` (ID changes with a discriminator, keeps its format, s
   func Render(p *Plan, hc *cautils.HelmChart, repoRoot string) (map[string][]workloadinterface.IMetadata, error)
   func NormalizeRepoURL(u string) string
   func ShortenName(name string) string // helm-controller's 53-character rule
-  func IsNamespaced(kind string) bool
+
+  type Scope int
+  const (
+      ScopeUnknown Scope = iota
+      ScopeNamespaced
+      ScopeCluster
+  )
+  // Built from the built-in table plus every CRD found for the render (7.5).
+  type ScopeIndex struct {
+      byGroupKind map[schema.GroupKind]Scope // built-in table, then CRDs; disagreeing CRDs store ScopeUnknown
+  }
+  func NewScopeIndex(chartCRDs, dependencyCRDs, scanCRDs []workloadinterface.IMetadata) *ScopeIndex
+  func (s *ScopeIndex) Scope(apiVersion, kind string) Scope
   ```
 
 - `core/pkg/resourcehandler/gitops.go` (new): the pass called at the end of `getResourcesFromInput`. It collects documents, finds owners, plans, renders, sets the discriminator and `Source.GitOpsOwner`, and fills the summary.
@@ -484,8 +528,8 @@ Tests: `TestDiscriminator` (ID changes with a discriminator, keeps its format, s
 - `core/pkg/anonymizer/session.go` and `core/pkg/reportcrypto/decrypt.go`: transform and decrypt `GitOpsOwner` field by field (both transform `Source` field by field today, so a new field would otherwise stay in cleartext).
 - Printers: the `Rendered by:` line, the GitOps summary, the SARIF related location.
 - `core/pkg/fixhandler`: a guard so `fix` and the chart-values suggestions skip owner renders until phase 3.
-- **Tests:** `TestFindOwners`, `TestNormalizeRepoURL`, `TestFluxReleaseNameAndNamespace`, `TestFluxValuesPrecedence`, `TestArgoValuesPrecedence`, `TestNamespaceAndReleaseRules`, `TestArgoReleaseNameRules`, `TestChartLookup`, `TestSourceLookupScope`, `TestTwoOwnersOfOneChartGetDifferentIDs`, `TestCRDsInRender`, `TestRecord`, `TestMarkShared`, `TestSummaryText`, `TestGitOpsPassInLoader`, `TestGitOpsPassOffChangesNothing`, `TestTransformResourceSourceGitOpsOwner`, `TestEncryptedGitOpsOwnerDecrypts`, `TestTransformGitOpsSummary`, `TestTransformSessionHidesGitOpsSummary`.
-- **Not built yet:** the `Rendered by:` line, the SARIF related location, the fingerprint change, owner caps, the discriminator and console summary under `--hide`, the no-network test for the GitOps pass, the report-size measurement.
+- **Tests:** `TestFindOwners`, `TestNormalizeRepoURL`, `TestFluxReleaseNameAndNamespace`, `TestFluxValuesPrecedence`, `TestArgoValuesPrecedence`, `TestNamespaceAndReleaseRules`, `TestArgoReleaseNameRules`, `TestChartLookup`, `TestScopeBuiltIn`, `TestScopeFromChartCRDs`, `TestScopeFromDependencyCRDs`, `TestScopeFromOtherScanOutput`, `TestScopeMissingCRDIsUnknown`, `TestScopeConflictingCRDsIsUnknown`, `TestClusterScopedCustomResourceGetsNoNamespace`, `TestNamespacedCustomResourceGetsNamespace`, `TestUnknownScopeMarksPartial`, `TestSourceLookupScope`, `TestTwoOwnersOfOneChartGetDifferentIDs`, `TestCRDsInRender`, `TestRecord`, `TestMarkShared`, `TestSummaryText`, `TestGitOpsPassInLoader`, `TestGitOpsPassOffChangesNothing`, `TestTransformResourceSourceGitOpsOwner`, `TestEncryptedGitOpsOwnerDecrypts`, `TestTransformGitOpsSummary`, `TestTransformSessionHidesGitOpsSummary`.
+- **Not built yet:** the CRD scope lookup (the prototype uses a built-in list only), the `Rendered by:` line, the SARIF related location, the fingerprint change, owner caps, the discriminator and console summary under `--hide`, the no-network test for the GitOps pass, the report-size measurement.
 - **Exit:** the section 2.1 repro and the haynes-ops case fail with `--gitops`; two owners of one chart give two sets of findings; output without the flags is unchanged.
 
 ### 10.3 Phase 3: `fix` on owner values (weeks 8-9, about 2,200 lines)
@@ -538,9 +582,9 @@ Each PR stands alone and keeps output unchanged without the new flags.
 
 ## 11. Test plan
 
-- **Unit:** one table per rule (owner detection, URL matching, chart lookup and version ranges, each 7.4 precedence row, release names including the 53-character rule, namespace rules, CRDs), with the controller source line linked in each test. The tests named in section 10 already pass in the prototypes.
+- **Unit:** one table per rule (owner detection, URL matching, chart lookup and version ranges, chart source records (same name and version from two sources, only the wrong one supplied, unrecorded charts, digest pins), scope (built-in, CRD in the chart, in a dependency, elsewhere in the scan, missing, conflicting), each 7.4 precedence row, release names including the 53-character rule, namespace rules, CRDs), with the controller source line linked in each test. The tests named in section 10 already pass in the prototypes.
 - **Loader:** owners from Kustomize outputs vs plain files, bases only through the builds that include them, two owners of one chart, patch files ignored, ID stability for default renders.
-- **Scan level:** the 2.1 repro, a chart with `required` values, a namespace-less Flux Kustomization, a remote HelmRelease with and without `--helm-chart-dir`.
+- **Scan level:** the 2.1 repro, a chart with `required` values, a namespace-less Flux Kustomization, a remote HelmRelease with and without `--helm-chart-dir`, the same HelmRelease with only a same-name chart from another repository supplied (not rendered), and a chart that installs cluster-scoped and namespaced custom resources, with and without their CRDs.
 - **Regression:** JSON output without the flags compared with the previous build on the fixture set, after normalising timestamps, report IDs, result ordering and the score digits that already vary between runs.
 - **Fix:** the table in 10.3, plus golden diffs and the `--verify` round trip.
 - **Security:** no-network tests for dependency filling and the GitOps pass, path escape and symlink tests, owner caps, `--hide` leaks nothing in the report or the console (names, paths, chart dirs, discriminators).
@@ -563,7 +607,8 @@ Each PR stands alone and keeps output unchanged without the new flags.
 | Risk | Mitigation |
 |---|---|
 | Not enough users care (weak demand) | Phase 1 is useful on its own; docs fallback in section 12. |
-| Users won't set up `--helm-chart-dir` | The summary prints the exact `helm pull` commands; the docs give a CI recipe. |
+| Users won't set up `--helm-chart-dir` and its record file | The summary prints the exact `helm pull` command and record line; the docs give a CI recipe that writes both. |
+| Custom resources whose CRD isn't in the scan | Left as rendered with no namespace and marked partial (7.5); counted on the corpus in phase 2. |
 | Our values precedence differs from the controllers | Rules taken from controller source with line references; oracle checks; anything not modelled is marked partial. |
 | Helm 3 (Kubescape) vs Helm 4 (Argo CD 3.6, Flux helm-controller 1.7) template differences | Documented; checked on the corpus. |
 | `fix` writes a change that doesn't fix the finding, or changes more | Three render checks and the identity check; everything else is print-only; `--dry-run` and `--verify` as for other fixes. |
