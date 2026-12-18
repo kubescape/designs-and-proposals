@@ -387,9 +387,9 @@ Workload runtime events are exported as **OTLP Logs/Events**
      - `rate_capped` (per-node byte rate cap exceeded)
      - `buffer_evicted` (oldest never-attempted serialized batch evicted during outage)
      - `export_failed_permanent` (definitive non-retryable RPC error on a job with no prior ambiguous attempt — collector never persisted the batch)
-     - `export_unconfirmed` (ambiguous delivery outcome: any job that had at least one transport/timeout/unavailable attempt and never received a confirmed acceptance, even if a subsequent retry fails permanently, is evicted, or hits shutdown)
+     - `export_unconfirmed` (ambiguous delivery outcome: any job that had at least one transport/timeout/unavailable attempt and never received a confirmed acceptance—including `PartialSuccess.RejectedLogRecords` on a retry—even if a subsequent retry fails permanently, returns partial success, is evicted, or hits shutdown)
      - `shutdown_dropped` (definitive drop during `Stop()` for records never attempted: unresolved records in `attributionBuffer`, unsent intake records, and queued jobs with zero prior attempts when `shutdownGrace` expires)
-     - `collector_rejected` (`PartialSuccess.RejectedLogRecords` reported by receiver, attributed by per-family request batching or `"mixed"` fallback)
+     - `collector_rejected` (`PartialSuccess.RejectedLogRecords` reported by receiver on a job with `hadAmbiguousAttempt == false`, attributed by per-family request batching or `"mixed"` fallback)
      - `too_large` (single record exceeds `maxExportRequestBytes`)
    - `node_agent.runtime_obs.events_filtered.total{family}` (Counter — intentional CEL filter drops)
    - `node_agent.runtime_obs.events_gated.total` (Counter — scope-gate exclusions)
@@ -516,16 +516,21 @@ finishes populating from the Kubernetes API watch:
     evicted (`buffer_evicted`, or `export_unconfirmed` if `hadAmbiguousAttempt`
     is already set) to retain the most recent forensic events.
   - **Sticky uncertainty across retries:** Once `hadAmbiguousAttempt` is set on
-    a job, unless a later attempt receives explicit collector confirmation
-    (`OK` or `PartialSuccess`), **every** terminal failure—including a
-    subsequent permanent error such as `PermissionDenied`, `giveUp` exhaustion, or
-    shutdown timeout—must classify the unaccepted records as `export_unconfirmed`
-    (`delivery_unknown`) rather than `export_failed_permanent` or
-    `shutdown_dropped`.
+    a job, unless a later attempt receives explicit collector confirmation,
+    **every** terminal failure—including a subsequent permanent error such as
+    `PermissionDenied`, `giveUp` exhaustion, or shutdown timeout—must classify
+    the unaccepted records as `export_unconfirmed` (`delivery_unknown`) rather
+    than `export_failed_permanent` or `shutdown_dropped`.
+  - **OTLP partial-success settlement:** For a batch of `N` records returning
+    `PartialSuccess` with `R` rejections (clamped to `[0, N]`), retries stop:
+    `N - R` records are acknowledged (`events_exported.total`), and the `R`
+    rejected records are classified as `export_unconfirmed` (`delivery_unknown`)
+    when `hadAmbiguousAttempt == true` (because an earlier timed-out attempt may
+    already have persisted them), or as `collector_rejected` (`definitively_dropped`)
+    when `hadAmbiguousAttempt == false`.
   - Permanent errors (`InvalidArgument`, `Unauthenticated`, `PermissionDenied`,
     `Unimplemented`) on a job with `hadAmbiguousAttempt == false` fail fast as
-    `export_failed_permanent`; `PartialSuccess.RejectedLogRecords` updates
-    `collector_rejected` for the batch's `family`.
+    `export_failed_permanent`.
 
 ### 6.5 Ownership & graceful shutdown
 
@@ -777,7 +782,7 @@ entries ready for junior contributors.
 | ID | Task | Difficulty | Target Package | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|
 | **RO-7** | Dedicated CEL volume filter (`open` & `syscall`) | Maintainer Foundation | `pkg/runtimeobservability/` | RO-1 | Instantiate dedicated `nacel.NewCEL` engine with default `open` and `syscall` keep predicates; validate predicates at startup with probe events so invalid expressions fail open with a warning instead of dropping streams; unit tests for compile-fail, eval-error fail-open, and override expressions. |
-| **RO-8** | Byte-bounded FIFO OTLP retry sender & import-boundary tests | Maintainer Foundation | `pkg/runtimeobservability/sender/` | RO-6 | Implement `ExportSender` with `[]byte` jobs (`NoRetry`, `OnDrop func()`, sticky `hadAmbiguousAttempt`), `64 MiB` cap, oldest-eviction, `inFlight = 2`, `5s` attempt timeout, full-jitter backoff (`1s`–`30s`), `10s` gRPC `ConnectParams` cap, `export_failed_permanent` vs `export_unconfirmed` vs never-sent `shutdown_dropped`, `PartialSuccess` handling, and `2s` graceful shutdown drain; unit tests using mock `LogsServiceServer` covering outages, two-attempt timeout-then-`PermissionDenied` sticky ambiguity, never-sent shutdown drops, eviction order, `NoRetry`/`OnDrop`, `-race`, and an import-boundary test pinning `sender`, `ratelimit`, `summarizer`, and `redact` free of `containerwatcher`/eBPF/k8s imports. |
+| **RO-8** | Byte-bounded FIFO OTLP retry sender & import-boundary tests | Maintainer Foundation | `pkg/runtimeobservability/sender/` | RO-6 | Implement `ExportSender` with `[]byte` jobs (`NoRetry`, `OnDrop func()`, sticky `hadAmbiguousAttempt`), `64 MiB` cap, oldest-eviction, `inFlight = 2`, `5s` attempt timeout, full-jitter backoff (`1s`–`30s`), `10s` gRPC `ConnectParams` cap, `export_failed_permanent` vs `export_unconfirmed` vs never-sent `shutdown_dropped`, `PartialSuccess` handling (`N - R` acknowledged, `R` classified as `collector_rejected` when `hadAmbiguousAttempt == false` or `export_unconfirmed` when `hadAmbiguousAttempt == true`, with no further retry), and `2s` graceful shutdown drain; unit tests using mock `LogsServiceServer` covering outages, two-attempt timeout-then-`PermissionDenied` sticky ambiguity, both first-attempt and post-timeout `PartialSuccess` paths (asserting no further retry), never-sent shutdown drops, eviction order, `NoRetry`/`OnDrop`, `-race`, and an import-boundary test pinning `sender`, `ratelimit`, `summarizer`, and `redact` free of `containerwatcher`/eBPF/k8s imports. |
 | **RO-9** | Sticky PodUID & bounded async attribution buffer | Advanced | `pkg/runtimeobservability/` | RO-3a..RO-3d | Implement `ContainerCallback` sticky `PodUID` LRU (`16384` cap), host/standalone immediate bypass, and `4096`-record / `16 MiB` / `30s` TTL attribution buffer with `Pod.UID` + `podContainsContainer` reuse checks; unit tests covering pod-name reuse, expired TTL drops, and byte-cap drops. |
 | **RO-10** | Exporter orchestrator, intake byte bounds, extension wiring & drop ledger | Intermediate | `pkg/runtimeobservability/` | RO-1..RO-9 | Wire `EnrichedEventReceiver` + `ContainerReceiver` + `ScopeGate` + `RecordEncoder` + `ExtractorRegistry` + `SubmitLogRecord` + byte-bounded intake (`4096` / `16 MiB`) + exporter goroutine + `Stop()` (`wg.Wait()`) + Tier 1 drop-ledger metrics (`node_agent.runtime_obs.*`) + 1m summary log; end-to-end in-process OTLP collector tests verifying sender-side exact conservation (including shutdown with unresolved attribution and never-sent queued jobs), independent receiver UID uniqueness (including ack-withheld timeout scenarios), stalled-consumer large-record intake limits, and custom encoder/extractor registration. |
 | **RO-11** | `ContainerWatcher`, `TracerIsEnabled` & `cmd/main.go` wiring | Intermediate | `pkg/containerwatcher/v2/`, `cmd/` | RO-1, RO-10 | Decouple tracer `IsEnabled` via `NeedsEventType` (respecting `D*` flags), add `ExitEventType` to `EventHandlerFactory.handlers`, register `runtimeobservability` on `thirdPartyEventReceivers` + `ContainerWatcher.RegisterContainerReceiver`, and call `Stop()` on shutdown. |
@@ -833,6 +838,12 @@ entries ready for junior contributors.
        times out, then attempt 2 returns `PermissionDenied`; verify sticky
        `hadAmbiguousAttempt` keeps the batch under `export_unconfirmed`
        (`delivery_unknown`) rather than `export_failed_permanent`.
+     - **Partial success after lost acknowledgment:** attempt 1 persists both
+       records in a 2-record batch and times out, then attempt 2 returns
+       `PartialSuccess` accepting 1 and rejecting 1; verify retries stop, 1 is
+       acknowledged, 1 is classified as `export_unconfirmed` (not
+       `collector_rejected`), and `unique_received <= acknowledged + delivery_unknown`
+       holds (`2 <= 1 + 1`).
      - **Shutdown with pending work:** call `Stop()` while unresolved
        attribution records and never-sent queued jobs remain past
        `shutdownGrace`, verifying they count as `shutdown_dropped` so the
