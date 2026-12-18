@@ -253,9 +253,14 @@ distributions without exposing downstream-specific concepts in OSS code:
   allowing alternative encoders (such as OCSF mappings, custom SIEM schemas, or
   downstream contracts) to swap serialization without duplicating intake,
   attribution, rate limiting, or retry delivery.
-- **`ScopeGate` (`Allow(*ebpfevents.EnrichedEvent) bool`):** Abstracts workload
-  filtering so Phase 1 static namespace/label checks, Phase 2 CRD policies, and
-  custom distribution gates share one non-blocking pre-extraction hook.
+- **`ScopeGate` (`Evaluate(*ebpfevents.EnrichedEvent) ScopeDecision`):**
+  Abstracts workload filtering so Phase 1 static namespace/label checks,
+  Phase 2 CRD policies, and custom distribution gates share one non-blocking
+  pre-extraction hook. Returning an immutable `ScopeDecision` value
+  (`{Allowed bool, Families FamilySet, DisableDefaultFilters bool, PolicyVersion uint64, ExpiresAt time.Time}`)
+  guarantees that the scope gate and the downstream CEL volume filter evaluate
+  the **exact same policy snapshot** for each event, even across concurrent
+  policy updates or expirations.
 - **`ExtractorRegistry` & `SubmitLogRecord`:** Allows `ThirdPartyEventReceivers`
   tracers and non-eBPF runtime sources (such as gVisor `RuntimeObservation`
   events) to plug in custom event extractors or submit pre-built OTLP
@@ -380,7 +385,8 @@ Workload runtime events are exported as **OTLP Logs/Events**
      - `attribution_expired` (pod metadata unresolved before 30s TTL)
      - `rate_capped` (per-node byte rate cap exceeded)
      - `buffer_evicted` (oldest serialized batch evicted during outage)
-     - `export_failed` (non-retryable RPC error or `giveUp` timeout exhausted)
+     - `export_failed_permanent` (definitive non-retryable RPC error — collector never persisted the batch)
+     - `export_unconfirmed` (ambiguous transport/timeout failure when `giveUp` or shutdown expires — collector may have persisted the batch without returning an ack)
      - `collector_rejected` (`PartialSuccess.RejectedLogRecords` reported by receiver, attributed by per-family request batching or `"mixed"` fallback)
      - `too_large` (single record exceeds `maxExportRequestBytes`)
    - `node_agent.runtime_obs.events_filtered.total{family}` (Counter — intentional CEL filter drops)
@@ -478,8 +484,11 @@ finishes populating from the Kubernetes API watch:
   (clamped to `[1s, 10m]`), the exporter goroutine folds `network` events sharing
   `(k8s.pod.uid, container.id, pid, uid, exePath, comm, direction, dstIP, dstPort, proto, dstResolved)`
   into a single summary `LogRecord` carrying `count`, `first_seen`, and
-  `last_seen`. A key cap (`maxSummaryKeys = 10000`) forces an early flush so
-  port-scan floods cannot exhaust memory.
+  `last_seen`. Both a key cap (`maxSummaryKeys = 10000`) and a retained-byte
+  flush threshold (`maxSummaryBytes = 8 MiB`, accounting for map overhead and
+  per-key variable strings such as up to 4 KiB `exePath` values) trigger an
+  early flush so port-scan floods with long distinct executable paths cannot
+  exhaust memory.
 - **Per-node byte rate limiter:** Before serialization, a fixed-window byte
   limiter (`maxBytesPerMinute`, `0` = unlimited) guards downstream collectors
   from runaway workloads. When tripped, subsequent records in the window are
@@ -501,8 +510,11 @@ finishes populating from the Kubernetes API watch:
   - When a new job exceeds `bufferBytes`, the **oldest** queued job(s) are
     evicted (`buffer_evicted`) to retain the most recent forensic events.
   - Permanent errors (`InvalidArgument`, `Unauthenticated`, `PermissionDenied`,
-    `Unimplemented`) fail fast (`export_failed`); `PartialSuccess.RejectedLogRecords`
-    updates `collector_rejected` for the batch's `family`.
+    `Unimplemented`) fail fast (`export_failed_permanent`); retry exhaustion or
+    shutdown timeout on transport/deadline errors records `export_unconfirmed`
+    so ambiguous deliveries are never conflated with definitive drops; and
+    `PartialSuccess.RejectedLogRecords` updates `collector_rejected` for the
+    batch's `family`.
 
 ### 6.5 Ownership & graceful shutdown
 
@@ -595,6 +607,7 @@ runtimeObservability:
     exportGiveUpSeconds: 300                     # 5m
     maxBytesPerMinute: 0                         # 0 = unlimited
     networkSummaryWindow: "10s"                  # 0s = emit every raw connection
+    networkSummaryMaxBytes: 8388608              # 8 MiB retained-byte flush cap
   derivedMetrics:
     enabled: false                               # Tier 2 low-cardinality workload counters
 ```
@@ -622,6 +635,9 @@ connectors:
       - context: log
         condition: log.attributes["kubescape.event.family"] == "file"
         pipelines: [logs/file]
+      - context: log
+        condition: log.attributes["kubescape.event.family"] == "dns"
+        pipelines: [logs/dns]
 
 exporters:
   debug:
@@ -645,9 +661,12 @@ service:
     logs/file:
       receivers: [routing]
       exporters: [otlp/backend]
+    logs/dns:
+      receivers: [routing]
+      exporters: [otlp/backend]
     logs/other:
       receivers: [routing]
-      exporters: [debug]
+      exporters: [otlp/backend, debug] # forwards opt-in http/security/custom families
 ```
 
 ### Layer 2 — Phase 2: Dynamic Scoping for On-Demand Forensics
@@ -661,12 +680,13 @@ events for one suspicious pod for 30 minutes without flooding the cluster):
      (default `"true"` value match).
    - **Positive-only verdict cache with watch-driven invalidation:** Because
      Kubernetes pod labels can lag container creation, `ScopeGate` caches only
-     enrolled (`true`) verdicts in a bounded map, never caching `false` on a
-     newly started pod whose labels have not yet arrived. To ensure label removal
-     revokes capture promptly, `ScopeGate` subscribes to Pod and Namespace
-     update/delete events from `K8sObjectCache` / informer callbacks and
-     **immediately evicts** affected container entries whenever a pod or
-     namespace label changes or a container stops.
+     enrolled (`true`) decisions (`{ScopeDecision, PolicyVersion, ExpiresAt}`)
+     in a bounded map, never caching `false` on a newly started pod whose labels
+     have not yet arrived. To ensure label removal revokes capture promptly,
+     `ScopeGate` subscribes to Pod and Namespace update/delete events from
+     `K8sObjectCache` / informer callbacks and **immediately evicts** affected
+     container entries whenever a pod or namespace label changes or a container
+     stops.
 2. **Dynamic Policy CRDs (`RuntimeObservabilityPolicy` / `ClusterRuntimeObservabilityPolicy`):**
    - Follows the RBAC-aligned namespaced/cluster-scoped precedence pattern from
      Kubescape's scoped runtime rules proposal (`ClusterRuntimeObservabilityPolicy`
@@ -675,11 +695,14 @@ events for one suspicious pod for 30 minutes without flooding the cluster):
    - Supports pod/namespace `matchLabels` selectors, per-policy family overrides,
      `disableDefaultFilters: true` for temporary full-fidelity capture, and an
      optional `spec.expiresAt` timestamp.
-   - **Wall-clock expiry without watch dependency:** `ScopeGate` checks
-     `spec.expiresAt` against the current wall clock on **every** policy
-     evaluation (so an expired policy stops matching immediately even if no
-     Kubernetes watch event arrives), backed by a periodic sweep that evicts
-     expired policy state and cached container verdicts.
+   - **Snapshot consistency & wall-clock expiry without watch dependency:**
+     `ScopeGate.Evaluate` returns one immutable `ScopeDecision` per event that
+     both the scope check and the CEL volume filter consume together. On **every**
+     evaluation—including cache hits—`ScopeGate` checks `now < decision.ExpiresAt`
+     (and `decision.PolicyVersion` against the active policy generation),
+     falling back immediately to default filtering/scoping on expiry even if no
+     Kubernetes watch event arrives, backed by a periodic sweep that evicts
+     expired entries.
    - Watched via the existing `pkg/watcher/dynamicwatcher` machinery and applied
      atomically inside `ScopeGate`—no `node-agent` restart and no changes to
      kernel `gadget_mntns_filter_map`.
@@ -724,7 +747,7 @@ entries ready for junior contributors.
 | **RO-3b** | File family extractors (`open`, `symlink`, `hardlink`) | Good First Issue | `pkg/runtimeobservability/extract/` | None | Pure functions mapping `open`, `symlink`, and `hardlink` into owned structs plus a sensitive-path classifier; unit tests covering nil/empty fields and link target paths. |
 | **RO-3c** | Network, DNS & HTTP family extractors | Good First Issue | `pkg/runtimeobservability/extract/` | None | Pure functions deep-copying `network`, `dns`, and `http` events into owned structs; unit tests covering IPv4/IPv6, DNS answers slice copy, and HTTP header/query redaction. |
 | **RO-3d** | Security family extractors (`capabilities`, `ptrace`, `kmod`, `unshare`, `bpf`, `iouring`, `ssh`, `syscall`) | Good First Issue | `pkg/runtimeobservability/extract/` | None | Pure functions mapping all 8 security-family event types into owned structs; unit tests for every event type including optional/empty fields. |
-| **RO-4** | Windowed `network` connection summarizer | Maintainer Foundation | `pkg/runtimeobservability/summarizer/` | None | Single-goroutine `NetSummarizer` folding connections by 11-tuple key within `[1s, 10m]` window, enforcing `maxKeys = 10000` early flush and `maxCount` overflow; deterministic clock-injected unit tests. |
+| **RO-4** | Windowed `network` connection summarizer | Maintainer Foundation | `pkg/runtimeobservability/summarizer/` | None | Single-goroutine `NetSummarizer` folding connections by 11-tuple key within `[1s, 10m]` window, enforcing both `maxKeys = 10000` and `maxSummaryBytes = 8 MiB` early flushes plus `maxCount` overflow; deterministic clock-injected unit tests including long distinct `exePath` strings. |
 | **RO-5** | Per-node fixed-window byte rate limiter | Maintainer Foundation | `pkg/runtimeobservability/ratelimit/` | None | Single-goroutine `ByteLimiter` enforcing `maxBytesPerMinute`, returning a `Saturation` marker at most once per saturated window (`0` = unlimited); clock-injected unit tests. |
 | **RO-6** | OTLP `RecordEncoder`, per-family protobuf builder & 4 MiB chunker | Intermediate | `pkg/runtimeobservability/otlp/` | RO-3a..RO-3d | Define `RecordEncoder` interface + default OTel SemConv encoder grouping `collogspb.ExportLogsServiceRequest` batches by `kubescape.event.family` under `4 MiB - 64 KiB`, handling single-record `too_large` drops and UUIDv4 `log.record.uid`; unit tests verifying protobuf encoding, per-family batching, uint64 string formatting, and chunk boundaries. |
 
@@ -733,9 +756,9 @@ entries ready for junior contributors.
 | ID | Task | Difficulty | Target Package | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|
 | **RO-7** | Dedicated CEL volume filter (`open` & `syscall`) | Maintainer Foundation | `pkg/runtimeobservability/` | RO-1 | Instantiate dedicated `nacel.NewCEL` engine with default `open` and `syscall` keep predicates; validate predicates at startup with probe events so invalid expressions fail open with a warning instead of dropping streams; unit tests for compile-fail, eval-error fail-open, and override expressions. |
-| **RO-8** | Byte-bounded FIFO OTLP retry sender & import-boundary tests | Maintainer Foundation | `pkg/runtimeobservability/sender/` | RO-6 | Implement `ExportSender` with `[]byte` jobs (`NoRetry`, `OnDrop func()`), `64 MiB` cap, oldest-eviction, `inFlight = 2`, `5s` attempt timeout, full-jitter backoff (`1s`–`30s`), `10s` gRPC `ConnectParams` cap, `PartialSuccess` handling, and `2s` graceful shutdown drain; unit tests using mock `LogsServiceServer` covering outages, eviction order, `NoRetry`/`OnDrop`, permanent vs transient errors, `-race`, and an import-boundary test pinning `sender`, `ratelimit`, `summarizer`, and `redact` free of `containerwatcher`/eBPF/k8s imports. |
+| **RO-8** | Byte-bounded FIFO OTLP retry sender & import-boundary tests | Maintainer Foundation | `pkg/runtimeobservability/sender/` | RO-6 | Implement `ExportSender` with `[]byte` jobs (`NoRetry`, `OnDrop func()`), `64 MiB` cap, oldest-eviction, `inFlight = 2`, `5s` attempt timeout, full-jitter backoff (`1s`–`30s`), `10s` gRPC `ConnectParams` cap, distinguishing `export_failed_permanent` vs `export_unconfirmed`, `PartialSuccess` handling, and `2s` graceful shutdown drain; unit tests using mock `LogsServiceServer` covering outages, unacknowledged-accept timeouts, eviction order, `NoRetry`/`OnDrop`, `-race`, and an import-boundary test pinning `sender`, `ratelimit`, `summarizer`, and `redact` free of `containerwatcher`/eBPF/k8s imports. |
 | **RO-9** | Sticky PodUID & bounded async attribution buffer | Advanced | `pkg/runtimeobservability/` | RO-3a..RO-3d | Implement `ContainerCallback` sticky `PodUID` LRU (`16384` cap), host/standalone immediate bypass, and `4096`-record / `16 MiB` / `30s` TTL attribution buffer with `Pod.UID` + `podContainsContainer` reuse checks; unit tests covering pod-name reuse, expired TTL drops, and byte-cap drops. |
-| **RO-10** | Exporter orchestrator, intake byte bounds, extension wiring & drop ledger | Intermediate | `pkg/runtimeobservability/` | RO-1..RO-9 | Wire `EnrichedEventReceiver` + `ContainerReceiver` + `ScopeGate` + `RecordEncoder` + `ExtractorRegistry` + `SubmitLogRecord` + byte-bounded intake (`4096` / `16 MiB`) + exporter goroutine + `Stop()` (`wg.Wait()`) + Tier 1 drop-ledger metrics (`node_agent.runtime_obs.*`) + 1m summary log; end-to-end in-process OTLP collector conservation test (with UID dedup + `network_folded`), stalled-consumer large-record intake test, and custom encoder/extractor registration tests. |
+| **RO-10** | Exporter orchestrator, intake byte bounds, extension wiring & drop ledger | Intermediate | `pkg/runtimeobservability/` | RO-1..RO-9 | Wire `EnrichedEventReceiver` + `ContainerReceiver` + `ScopeGate` + `RecordEncoder` + `ExtractorRegistry` + `SubmitLogRecord` + byte-bounded intake (`4096` / `16 MiB`) + exporter goroutine + `Stop()` (`wg.Wait()`) + Tier 1 drop-ledger metrics (`node_agent.runtime_obs.*`) + 1m summary log; end-to-end in-process OTLP collector tests verifying sender-side exact conservation, independent receiver UID uniqueness (including ack-withheld timeout scenarios), stalled-consumer large-record intake limits, and custom encoder/extractor registration. |
 | **RO-11** | `ContainerWatcher`, `TracerIsEnabled` & `cmd/main.go` wiring | Intermediate | `pkg/containerwatcher/v2/`, `cmd/` | RO-1, RO-10 | Decouple tracer `IsEnabled` via `NeedsEventType` (respecting `D*` flags), add `ExitEventType` to `EventHandlerFactory.handlers`, register `runtimeobservability` on `thirdPartyEventReceivers` + `ContainerWatcher.RegisterContainerReceiver`, and call `Stop()` on shutdown. |
 
 ### Milestone 3 — Packaging, Docs & Verification
@@ -743,14 +766,14 @@ entries ready for junior contributors.
 | ID | Task | Difficulty | Target Package / Repo | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|
 | **RO-12** | Helm chart values, Secret mount & docs | Good First Issue | `kubescape/helm-charts`, `kubescape/node-agent/docs/` | RO-11 | Expose `runtimeObservability.*` in Helm `values.yaml` and ConfigMap/DaemonSet templates (disabled by default), add optional `Secret` env injection, and document collector routing + attribute reference. |
-| **RO-13** | Component test, Collector config validation & load/drop-regression check | Intermediate | `pkg/runtimeobservability/`, `tests/` | RO-11 | Add component/integration test running `node-agent` against an in-process OTLP collector, validate the reference Collector routing config with two families sharing one `ResourceLogs` batch, and verify under sustained event load that enabling `runtimeObservability` adds zero regressions to `EbpfEventsDroppedAsOf()` or detection latency. |
+| **RO-13** | Component test, Collector config validation & load/drop-regression check | Intermediate | `pkg/runtimeobservability/`, `tests/` | RO-11 | Add component/integration test running `node-agent` against an in-process OTLP collector, validate the reference Collector routing config with two families sharing one `ResourceLogs` batch and verify backend delivery for every enabled family (`process`, `file`, `network`, `dns`, and opt-in `http`/`security`), and verify under sustained event load that enabling `runtimeObservability` adds zero regressions to `EbpfEventsDroppedAsOf()` or detection latency. |
 
 ### Milestone 4 — Dynamic Scoping & Derived Metrics (Phase 2)
 
 | ID | Task | Difficulty | Target Package | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|
-| **RO-14** | Userspace label scope gate (positive-only cache & watch invalidation) | Good First Issue | `pkg/runtimeobservability/` | RO-10 | Implement `ScopeGate` supporting namespace allow/deny lists and `kubescape.io/runtime-observability` pod/namespace label matching with positive-only caching + immediate Pod/Namespace update invalidation + `RemoveContainer` eviction; unit tests for startup label lag and label removal on a running pod with `runtimeDetectionEnabled: false`. |
-| **RO-15** | `RuntimeObservabilityPolicy` CRDs & dynamic tracer reconciliation | Advanced | `kubescape/storage`, `pkg/watcher/`, `pkg/containerwatcher/v2/`, `pkg/runtimeobservability/` | RO-14 | Define `RuntimeObservabilityPolicy` / `ClusterRuntimeObservabilityPolicy` CRD schemas (`selector`, `families`, `filters`, `expiresAt`), wire `dynamicwatcher` updates + wall-clock expiry check + `TracerManager.EnsureTracerStarted` (and `scope.preactivateFamilies`); tests for enrollment, label/policy revocation, and expiry without watch events on a running pod with detection off. |
+| **RO-14** | Userspace label scope gate (positive-only cache & watch invalidation) | Good First Issue | `pkg/runtimeobservability/` | RO-10 | Implement `ScopeGate.Evaluate` returning immutable `ScopeDecision`, supporting namespace allow/deny lists and `kubescape.io/runtime-observability` pod/namespace label matching with positive-only caching + immediate Pod/Namespace update invalidation + `RemoveContainer` eviction; unit tests for startup label lag and label removal on a running pod with `runtimeDetectionEnabled: false`. |
+| **RO-15** | `RuntimeObservabilityPolicy` CRDs & dynamic tracer reconciliation | Advanced | `kubescape/storage`, `pkg/watcher/`, `pkg/containerwatcher/v2/`, `pkg/runtimeobservability/` | RO-14 | Define `RuntimeObservabilityPolicy` / `ClusterRuntimeObservabilityPolicy` CRD schemas (`selector`, `families`, `filters`, `expiresAt`), wire `dynamicwatcher` updates + per-evaluation `ScopeDecision` snapshot & wall-clock expiry check (even on cache hits) + `TracerManager.EnsureTracerStarted` (and `scope.preactivateFamilies`); tests for enrollment, label/policy revocation, and two-pod ordinary `open` filtering where only the enrolled pod exports and its next event after `expiresAt` is filtered even on a cache hit. |
 | **RO-16** | Opt-in Tier 2 derived workload metrics | Good First Issue | `pkg/runtimeobservability/` | RO-10 | Add `node_agent.runtime_obs.workload_events.total{k8s.namespace.name,kubescape.event.family}` gated behind `derivedMetrics.enabled` with tests asserting no high-cardinality attributes are attached. |
 
 ---
@@ -765,13 +788,25 @@ entries ready for junior contributors.
      byte limit, network summarizer window/cap flush, rate limiter saturation
      transition, sender retry/eviction/partial-acknowledgment, pod-UID reuse
      guard, and dynamic enrollment/revocation/expiry.
-2. **In-process OTLP collector integration test:**
+2. **In-process OTLP collector integration test (sender conservation + independent receiver uniqueness):**
    - Start a local gRPC `LogsServiceServer` that deduplicates retried deliveries
      by `log.record.uid` (`unique_received`), feed synthetic `EnrichedEvent`s
      across all families (including repeated connections folded by the network
      summarizer), trigger collector outage + recovery + shutdown, and assert
-     exact sum conservation:
-     `unique_received + network_folded + dropped(all reasons) + filtered + gated == submitted`.
+     two independent invariants:
+     - **Sender-side exact conservation (disjoint outcomes):**
+       `acknowledged + definitively_dropped + delivery_unknown + network_folded + filtered + gated == submitted`,
+       where `acknowledged` = `events_exported.total`, `delivery_unknown` =
+       `events_dropped.total{reason="export_unconfirmed"}`, and `definitively_dropped`
+       sums all non-ambiguous drop reasons (`intake_full`, `intake_bytes_limit`,
+       `attribution_limit`, `attribution_expired`, `rate_capped`, `buffer_evicted`,
+       `too_large`, `collector_rejected`, `export_failed_permanent`).
+     - **Receiver-side uniqueness:** `unique_received <= acknowledged + delivery_unknown`,
+       with zero duplicate UIDs post-dedup.
+   - Include a dedicated **ambiguous-delivery test** where the mock collector
+     persists a request and withholds every acknowledgment until `giveUp`,
+     verifying the batch counts under `delivery_unknown` without double-counting
+     against `unique_received`.
 3. **Full-agent load & drop-regression check:**
    - Run the existing sustained eBPF load benchmark in `pkg/containerwatcher/v2`
      with `runtimeObservability.enabled=false` (confirming 0 overhead) and
@@ -786,7 +821,7 @@ entries ready for junior contributors.
 | Intake channel | `4,096` records, `16 MiB` retained byte cap (`intakeMaxBytes`) | `<= 16 MiB` |
 | Attribution buffer | `4,096` records, `16 MiB` payload cap, `30s` TTL | `<= 16 MiB` |
 | Sticky PodUID LRU | `16,384` container IDs | `~2 MiB` |
-| Network summarizer | `10,000` active 11-tuple keys | `~4 MiB` |
+| Network summarizer | `10,000` active 11-tuple keys, `8 MiB` retained-byte flush cap (`networkSummaryMaxBytes`) | `<= 8 MiB` |
 | Export retry queue | `64 MiB` serialized protobuf bytes | `<= 64 MiB` (evicts oldest) |
 
 ---
