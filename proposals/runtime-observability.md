@@ -260,7 +260,10 @@ distributions without exposing downstream-specific concepts in OSS code:
   tracers and non-eBPF runtime sources (such as gVisor `RuntimeObservation`
   events) to plug in custom event extractors or submit pre-built OTLP
   `LogRecord`s into the same rate limiter, drop ledger, and byte-bounded retry
-  sender—without adding special-case fields to OSS `RuntimeRecord`.
+  sender—without adding special-case fields to OSS `RuntimeRecord`. To preserve
+  the privacy guarantee uniformly, records submitted via `SubmitLogRecord` must
+  either pass through the pipeline's redactor before enqueueing or carry a
+  documented pre-redaction contract in the submitting extension.
 - **No dead hooks:** Every exported interface method and sender option (such as
   `sender.Job` `NoRetry` and `OnDrop func()` callbacks) must have an OSS caller
   or dedicated unit test so external contributors can verify its behavior
@@ -277,7 +280,10 @@ Workload runtime events are exported as **OTLP Logs/Events**
 
 - `LogRecord.event_name`: stable dot-separated event identifier (e.g.,
   `kubescape.runtime.process.exec`).
-- `LogRecord.time_unix_nano`: kernel event timestamp (`EnrichedEvent.Timestamp`).
+- `LogRecord.time_unix_nano`: kernel event timestamp (`EnrichedEvent.Timestamp`)
+  for synchronous hook/tracepoint events (`exec`, `open`, `network`, etc.); for
+  periodic poll observations (`syscall`), this is the collection read timestamp
+  rather than the exact syscall execution time (see Section 5.3).
 - `LogRecord.observed_time_unix_nano`: time the event entered the exporter.
 - `LogRecord.severity_number`: `SEVERITY_NUMBER_INFO` (with `WARN` reserved for
   optional saturation/diagnostic events).
@@ -331,7 +337,7 @@ Workload runtime events are exported as **OTLP Logs/Events**
 
 | `utils.EventType` | `kubescape.event.family` | `LogRecord.event_name` | Key Family Attributes (SemConv / `kubescape.*`) | Default Volume Control |
 |---|---|---|---|---|
-| `exec` | `process` | `kubescape.runtime.process.exec` | `process.executable.path`, `process.parent.executable.path`, `process.working_directory`, `process.command_args` (redacted), `kubescape.file.upper_layer`, `kubescape.process.lineage` (JSON tree) | Unconditional (hybrid lineage attached here only) |
+| `exec` | `process` | `kubescape.runtime.process.exec` | `process.executable.path`, `process.parent.executable.path`, `process.working_directory`, `process.command_args` (redacted), `kubescape.file.upper_layer`, `kubescape.process.lineage` (allowlisted JSON tree, no `Cmdline`) | Unconditional (hybrid lineage attached here only; depth capped) |
 | `exit` | `process` | `kubescape.runtime.process.exit` | `process.exit.code`, `kubescape.process.exit_signal` | Unconditional |
 | `open` | `file` | `kubescape.runtime.file.open` | `file.path`, `kubescape.file.operation` (`read`/`write`), `kubescape.file.flags` (`[]string`), `kubescape.file.is_dir`, `kubescape.file.sensitive` (`bool`) | **CEL-filtered** (default: credential, secret, key, SSH, kubeconfig, `.env` paths) |
 | `symlink` | `file` | `kubescape.runtime.file.symlink` | `file.path` (`newPath`), `kubescape.file.target_path` (`oldPath`), `kubescape.file.operation` (`symlink`), `process.executable.path` | Unconditional |
@@ -346,7 +352,16 @@ Workload runtime events are exported as **OTLP Logs/Events**
 | `bpf` | `security` | `kubescape.runtime.security.bpf` | `process.executable.path`, `kubescape.security.bpf_cmd`, `kubescape.security.bpf_attr_size` | Opt-in family, unconditional within family |
 | `iouring` | `security` | `kubescape.runtime.security.iouring` | `kubescape.security.iouring_opcode`, `kubescape.security.iouring_flags`, `kubescape.security.iouring_identifier` | Opt-in family, unconditional within family |
 | `ssh` | `security` | `kubescape.runtime.security.ssh` | `source.address`, `source.port`, `destination.address`, `destination.port` | Opt-in family, unconditional within family |
-| `syscall` | `security` | `kubescape.runtime.security.syscall` | `kubescape.security.syscall` | Opt-in family, **CEL-filtered** (default: privilege, mount, namespace, ptrace, module, bpf, keyctl syscalls) |
+| `syscall` | `security` | `kubescape.runtime.security.syscall` | `kubescape.security.syscall`, `kubescape.event.timing` (`"interval_poll"`) | Opt-in family, **CEL-filtered** (default: privilege, mount, namespace, ptrace, module, bpf, keyctl syscalls) |
+
+> **Syscall interval-poll semantics:** Unlike hook-driven tracers (`exec`,
+> `open`, `network`), `SyscallTracer` (`pkg/containerwatcher/v2/tracers/syscall.go`,
+> `pkg/utils/datasource_event.go`) polls per-container syscall bitmaps every
+> `syscallPollInterval` (default `5s`), emitting at most one entry per observed
+> syscall number per interval, stamped at read/collection time and carrying no
+> invocation count. Consumers must treat `syscall` records with
+> `kubescape.event.timing = "interval_poll"` as presence-within-interval
+> observations, not exact execution timestamps or call counts.
 
 **Explicitly excluded or deferred in v1:**
 - `fork`: opt-in debug only (high volume; `exec` + `ProcessTree` lineage covers forensics without per-fork noise).
@@ -359,13 +374,14 @@ Workload runtime events are exported as **OTLP Logs/Events**
    - `node_agent.runtime_obs.events_exported.total{family}` (Counter)
    - `node_agent.runtime_obs.events_dropped.total{family,reason}` (Counter), where
      `reason` is a closed enum:
-     - `intake_full` (non-blocking channel overflow)
+     - `intake_full` (non-blocking channel count overflow)
+     - `intake_bytes_limit` (retained intake byte cap or per-record size cap exceeded)
      - `attribution_limit` (attribution buffer count or byte cap exceeded)
      - `attribution_expired` (pod metadata unresolved before 30s TTL)
      - `rate_capped` (per-node byte rate cap exceeded)
      - `buffer_evicted` (oldest serialized batch evicted during outage)
      - `export_failed` (non-retryable RPC error or `giveUp` timeout exhausted)
-     - `collector_rejected` (`PartialSuccess.RejectedLogRecords` reported by receiver)
+     - `collector_rejected` (`PartialSuccess.RejectedLogRecords` reported by receiver, attributed by per-family request batching or `"mixed"` fallback)
      - `too_large` (single record exceeds `maxExportRequestBytes`)
    - `node_agent.runtime_obs.events_filtered.total{family}` (Counter — intentional CEL filter drops)
    - `node_agent.runtime_obs.events_gated.total` (Counter — scope-gate exclusions)
@@ -388,7 +404,9 @@ Workload runtime events are exported as **OTLP Logs/Events**
   existing feature flag is enabled **or** `cfg.RuntimeObservability.NeedsEventType(eventType)`
   is true—while continuing to honor explicit disable flags (`DExec`, `DOpen`,
   `DNetwork`, `DHttp`, `DSeccomp`, etc.). When `runtimeObservability.enabled` is
-  `false`, zero additional tracers start.
+  `false`, zero additional tracers start. For Phase 2 dynamic policies that target
+  families not enabled at startup, see Layer 2 (`TracerManager.EnsureTracerStarted`
+  reconciliation and `scope.preactivateFamilies`).
 - **Exit events (`ExitEventType`):** Add `ExitEventType` to
   `EventHandlerFactory.handlers` (`pkg/containerwatcher/v2/event_handler_factory.go`)
   so `runtimeobservability` receives process exit events without altering
@@ -401,7 +419,7 @@ Workload runtime events are exported as **OTLP Logs/Events**
   2s–10s TTLs) is tuned for alerting; forensic streams apply their own CEL
   predicates and network summarization window instead.
 
-### 6.2 Zero-retention copy invariant
+### 6.2 Zero-retention copy & bounded extraction invariant
 
 `ContainerWatcher` invokes `enrichedEvent.Event.Release()` immediately after
 `EventHandlerFactory.ProcessEvent` returns (`pkg/containerwatcher/v2/container_watcher.go`).
@@ -410,6 +428,17 @@ redact, and deep-copy all scalar fields, strings, and slices (`argv`, `dns.answe
 before pushing an owned `*RuntimeRecord` onto the bounded intake channel. No
 worker or background goroutine may hold a reference to `utils.K8sEvent` or
 `ebpfevents.EnrichedEvent`.
+
+To bound memory retained by queued owned records:
+- **Per-record extraction caps:** Limit lineage tree depth (default `16`
+  ancestors), `argv` slice length/bytes (default `64` args / `4 KiB`), and
+  variable path/query string lengths (default `4 KiB`) during extraction,
+  recording a truncation flag when exceeded.
+- **Total intake byte cap (`intakeMaxBytes`):** In addition to the channel slot
+  count (`4,096`), track estimated retained bytes atomically (`intakeBytes`).
+  Reserve each owned record's estimated byte size on enqueue and release it on
+  dequeue/drop; if the `16 MiB` intake byte cap would be exceeded, drop the
+  record immediately as `intake_bytes_limit`.
 
 ### 6.3 Sticky identity & bounded async attribution
 
@@ -441,8 +470,10 @@ finishes populating from the Kubernetes API watch:
 ### 6.4 Backpressure, retry sender & memory bounds
 
 - **Non-blocking intake:** `ReportEnrichedEvent` pushes to a bounded channel
-  (default `intakeChannelSize = 4096`). If full, the record is dropped
-  immediately and counted as `intake_full`—never blocking eBPF event processing.
+  (default `intakeChannelSize = 4096`, total retained `intakeMaxBytes = 16 MiB`).
+  If the channel is full or the byte reservation fails, the record is dropped
+  immediately and counted as `intake_full` or `intake_bytes_limit`—never
+  blocking eBPF event processing.
 - **Windowed network summarization (optional):** When `networkSummaryWindow > 0`
   (clamped to `[1s, 10m]`), the exporter goroutine folds `network` events sharing
   `(k8s.pod.uid, container.id, pid, uid, exePath, comm, direction, dstIP, dstPort, proto, dstResolved)`
@@ -455,8 +486,12 @@ finishes populating from the Kubernetes API watch:
   counted as `rate_capped`, and one structured diagnostic notice is emitted per
   saturated window so operators know the gap is intentional.
 - **Byte-bounded FIFO retry sender:**
-  - Batches are split below `maxExportRequestBytes = 4 MiB - 64 KiB`
-    (uncompressed protobuf size, respecting standard OTLP gRPC 4 MiB limits).
+  - Batches are grouped by `kubescape.event.family` and split below
+    `maxExportRequestBytes = 4 MiB - 64 KiB` (uncompressed protobuf size,
+    respecting standard OTLP gRPC 4 MiB limits). Grouping requests per family
+    ensures OTLP's batch-level `PartialSuccess.RejectedLogRecords` attributes
+    cleanly to the affected `family` (with `family="mixed"` as a defensive
+    fallback).
   - Each chunk is serialized once to `[]byte` and queued in a byte-bounded FIFO
     (`defaultExportBufferBytes = 64 MiB`), compressed with `gzip` by default.
   - `inFlight = 2` worker goroutines send requests with `attemptTimeout = 5s`
@@ -467,7 +502,7 @@ finishes populating from the Kubernetes API watch:
     evicted (`buffer_evicted`) to retain the most recent forensic events.
   - Permanent errors (`InvalidArgument`, `Unauthenticated`, `PermissionDenied`,
     `Unimplemented`) fail fast (`export_failed`); `PartialSuccess.RejectedLogRecords`
-    updates `collector_rejected`.
+    updates `collector_rejected` for the batch's `family`.
 
 ### 6.5 Ownership & graceful shutdown
 
@@ -487,22 +522,33 @@ finishes populating from the Kubernetes API watch:
 - **Transport security & auth:**
   - `https://` and `grpcs://` endpoints enforce TLS; optional `tls.caFile`,
     `tls.certFile`, `tls.keyFile` support private CAs and mTLS.
-  - Plaintext `http://` / `grpc://` / `host:port` is permitted for in-cluster
-    DaemonSet-to-local-Collector communication.
+  - Plaintext `http://` / `grpc://` / `host:port` is permitted **only** for
+    unauthenticated in-cluster DaemonSet-to-local-Collector communication; when
+    `headersSecretRef` or auth headers are configured, TLS (`https://` /
+    `grpcs://`) is required unless `allowInsecureHeaders: true` is explicitly
+    set.
   - Generic headers (e.g., `Authorization: Bearer ...` or custom header pairs)
     are injected from Kubernetes `Secret`-backed env vars or files—never
     hardcoded in `config.json` or logged.
 - **Privacy-by-default redaction (enabled by default, configurable opt-out):**
-  - **Command-line (`argv`) redaction:** Mask values following sensitive flags
-    (`--password`, `--token`, `--secret`, `--api-key`, `-p`, etc.), `KEY=VALUE`
-    assignments for secret-named keys, bearer/JWT tokens, and `user:pass@host`
-    credentials embedded in URLs.
+  - **Command-line (`argv`) & process-lineage safety:** Mask values following
+    sensitive flags (`--password`, `--token`, `--secret`, `--api-key`, `-p`,
+    etc.), `KEY=VALUE` assignments for secret-named keys, bearer/JWT tokens, and
+    `user:pass@host` credentials embedded in URLs. Because `node-agent`'s
+    `ProcessTree` (`pkg/processtree/conversion/convert.go`,
+    `pkg/processtree/container/container_processtree.go`) joins raw arguments
+    into `Cmdline` and propagates them to every ancestor node, `kubescape.process.lineage`
+    must serialize an **explicit field allowlist** (`pid`, `ppid`, `comm`, `path`,
+    `uid`, `gid`, `upper_layer`) and **omit `Cmdline` at every tree depth** so
+    neither child nor ancestor credentials leak.
   - **HTTP redaction (when `http` family is enabled):** Mask sensitive auth
     headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`,
     `Proxy-Authorization`) to `scheme + last 4 characters` plus a
     non-reversible SHA-256 correlation fingerprint (so analysts can correlate
-    reused credentials across workloads without exporting raw secrets), and
-    redact secret-named URL query parameters (`token`, `key`, `secret`,
+    reused credentials across workloads without exporting raw secrets)—and
+    for secrets of length `<= 4`, omit the trailing suffix completely
+    (`scheme + [REDACTED]` + fingerprint) so a short token is never exported in
+    full. Redact secret-named URL query parameters (`token`, `key`, `secret`,
     `signature`, `AWSAccessKeyId`, etc.).
 - **Fail-safe degradation:** A malformed CEL override or redaction edge case
   logs a warning and degrades cleanly (fail-open for CEL filter compilation so a
@@ -544,6 +590,7 @@ runtimeObservability:
     extraSensitiveFlags: []
   limits:
     intakeChannelSize: 4096
+    intakeMaxBytes: 16777216                     # 16 MiB
     exportBufferBytes: 67108864                  # 64 MiB
     exportGiveUpSeconds: 300                     # 5m
     maxBytesPerMinute: 0                         # 0 = unlimited
@@ -552,7 +599,8 @@ runtimeObservability:
     enabled: false                               # Tier 2 low-cardinality workload counters
 ```
 
-**Reference OpenTelemetry Collector pipeline** (routing by `kubescape.event.family`):
+**Reference OpenTelemetry Collector pipeline** (complete runnable config routing
+per-record by `kubescape.event.family`):
 
 ```yaml
 receivers:
@@ -565,12 +613,23 @@ connectors:
   routing:
     default_pipelines: [logs/other]
     table:
-      - statement: route() where attributes["kubescape.event.family"] == "process"
+      - context: log
+        condition: log.attributes["kubescape.event.family"] == "process"
         pipelines: [logs/process]
-      - statement: route() where attributes["kubescape.event.family"] == "network"
+      - context: log
+        condition: log.attributes["kubescape.event.family"] == "network"
         pipelines: [logs/network]
-      - statement: route() where attributes["kubescape.event.family"] == "file"
+      - context: log
+        condition: log.attributes["kubescape.event.family"] == "file"
         pipelines: [logs/file]
+
+exporters:
+  debug:
+    verbosity: basic
+  otlp/backend:
+    endpoint: backend-collector.monitoring.svc:4317
+    tls:
+      insecure: true
 
 service:
   pipelines:
@@ -579,7 +638,16 @@ service:
       exporters: [routing]
     logs/process:
       receivers: [routing]
-      exporters: [clickhouse] # or otlp/backend, loki, opensearch, etc.
+      exporters: [otlp/backend]
+    logs/network:
+      receivers: [routing]
+      exporters: [otlp/backend]
+    logs/file:
+      receivers: [routing]
+      exporters: [otlp/backend]
+    logs/other:
+      receivers: [routing]
+      exporters: [debug]
 ```
 
 ### Layer 2 — Phase 2: Dynamic Scoping for On-Demand Forensics
@@ -588,13 +656,17 @@ Once Phase 1 is stable, users often want **zero-restart forensic capture** on a
 specific workload (for example, turning on raw unfiltered `open` and `security`
 events for one suspicious pod for 30 minutes without flooding the cluster):
 
-1. **Pod / Namespace Label Opt-In:**
+1. **Pod / Namespace Label Opt-In & Immediate Revocation:**
    - Optional `scope.requireLabel: "kubescape.io/runtime-observability"` mode
-     (default `true` value match).
-   - **Positive-only verdict cache:** Because Kubernetes pod labels can lag
-     container creation, `ScopeGate` caches only enrolled (`true`) verdicts in a
-     bounded map (cleared at capacity or evicted on `RemoveContainer`), never
-     caching `false` on a newly started pod whose labels have not yet arrived.
+     (default `"true"` value match).
+   - **Positive-only verdict cache with watch-driven invalidation:** Because
+     Kubernetes pod labels can lag container creation, `ScopeGate` caches only
+     enrolled (`true`) verdicts in a bounded map, never caching `false` on a
+     newly started pod whose labels have not yet arrived. To ensure label removal
+     revokes capture promptly, `ScopeGate` subscribes to Pod and Namespace
+     update/delete events from `K8sObjectCache` / informer callbacks and
+     **immediately evicts** affected container entries whenever a pod or
+     namespace label changes or a container stops.
 2. **Dynamic Policy CRDs (`RuntimeObservabilityPolicy` / `ClusterRuntimeObservabilityPolicy`):**
    - Follows the RBAC-aligned namespaced/cluster-scoped precedence pattern from
      Kubescape's scoped runtime rules proposal (`ClusterRuntimeObservabilityPolicy`
@@ -602,11 +674,28 @@ events for one suspicious pod for 30 minutes without flooding the cluster):
      own namespace).
    - Supports pod/namespace `matchLabels` selectors, per-policy family overrides,
      `disableDefaultFilters: true` for temporary full-fidelity capture, and an
-     optional `spec.expiresAt` timestamp so forensic deep-captures automatically
-     revert after an incident investigation.
+     optional `spec.expiresAt` timestamp.
+   - **Wall-clock expiry without watch dependency:** `ScopeGate` checks
+     `spec.expiresAt` against the current wall clock on **every** policy
+     evaluation (so an expired policy stops matching immediately even if no
+     Kubernetes watch event arrives), backed by a periodic sweep that evicts
+     expired policy state and cached container verdicts.
    - Watched via the existing `pkg/watcher/dynamicwatcher` machinery and applied
      atomically inside `ScopeGate`—no `node-agent` restart and no changes to
      kernel `gadget_mntns_filter_map`.
+3. **Dynamic Tracer Activation for Late-Enabled Families:**
+   - Because `TracerManager.StartAllTracers` (`pkg/containerwatcher/v2/tracer_manager.go`)
+     currently skips tracers whose `IsEnabled(cfg)` was `false` at startup,
+     Phase 2 adds two complementary mechanisms:
+     - **Dynamic tracer reconciliation (`TracerManager.EnsureTracerStarted`):**
+       When a dynamic policy enables a previously inactive family (for example,
+       `http` or `security`), `ScopeGate` triggers `EnsureTracerStarted`
+       serialized through a single-flight loader (preserving staggered eBPF
+       startup memory behavior and honoring `D*` disable kill switches).
+     - **Optional static pre-activation (`scope.preactivateFamilies`):**
+       Deployments that prefer immutable kernel probe sets at boot can list
+       families to pre-attach in `TracerManager` while keeping userspace
+       `ScopeGate` closed until a label or policy matches.
 
 ---
 
@@ -629,15 +718,15 @@ entries ready for junior contributors.
 | ID | Task | Difficulty | Target Package | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|
 | **RO-1** | Config structs, validation, and `NeedsEventType` helper | Good First Issue | `pkg/config/` | None | Add `RuntimeObservabilityConfig` to `pkg/config/config.go` (default `Enabled: false`); validate endpoint scheme, duration bounds, and buffer minimums; add unit tests covering defaults, validation errors, and `NeedsEventType`. |
-| **RO-2a** | HTTP header & query redactor with correlation fingerprint | Maintainer Foundation | `pkg/runtimeobservability/redact/` | None | Pure `RedactHTTP(headers, rawQuery)` masking auth headers to `scheme + last 4 + SHA-256 fingerprint` and scrubbing secret query params; table-driven unit tests asserting raw secrets never appear in output. |
+| **RO-2a** | HTTP header & query redactor with correlation fingerprint | Maintainer Foundation | `pkg/runtimeobservability/redact/` | None | Pure `RedactHTTP(headers, rawQuery)` masking auth headers to `scheme + last 4 + SHA-256 fingerprint` (omitting suffix when length `<= 4`) and scrubbing secret query params; table-driven unit tests asserting raw secrets never appear in output. |
 | **RO-2b** | Command-line (`argv`) secret & URL-credential redactor | Good First Issue | `pkg/runtimeobservability/redact/` | None | Pure `RedactArgs([]string, extraFlags)` masking secret flags, `KEY=VALUE` secrets, bearer/JWTs, and `user:pass@host` URLs; table-driven unit tests including edge cases and no-op opt-out mode. |
-| **RO-3a** | Process family extractors (`exec`, `exit`) | Good First Issue | `pkg/runtimeobservability/extract/` | None | Pure functions mapping `exec` and `exit` (`utils.K8sEvent`) into owned structs with hybrid `ProcessTree` lineage (zero retained pointers); unit tests covering nil/empty fields and `argv` redaction integration. |
+| **RO-3a** | Process family extractors (`exec`, `exit`) | Good First Issue | `pkg/runtimeobservability/extract/` | RO-2b | Pure functions mapping `exec` and `exit` (`utils.K8sEvent`) into owned structs with allowlisted `ProcessTree` lineage (`pid`, `ppid`, `comm`, `path`, `uid`, `gid`, `upper_layer`, depth-capped, omitting `Cmdline` at every depth); unit tests covering full encoded `exec` records with distinct parent and child secrets asserting neither leaks. |
 | **RO-3b** | File family extractors (`open`, `symlink`, `hardlink`) | Good First Issue | `pkg/runtimeobservability/extract/` | None | Pure functions mapping `open`, `symlink`, and `hardlink` into owned structs plus a sensitive-path classifier; unit tests covering nil/empty fields and link target paths. |
 | **RO-3c** | Network, DNS & HTTP family extractors | Good First Issue | `pkg/runtimeobservability/extract/` | None | Pure functions deep-copying `network`, `dns`, and `http` events into owned structs; unit tests covering IPv4/IPv6, DNS answers slice copy, and HTTP header/query redaction. |
 | **RO-3d** | Security family extractors (`capabilities`, `ptrace`, `kmod`, `unshare`, `bpf`, `iouring`, `ssh`, `syscall`) | Good First Issue | `pkg/runtimeobservability/extract/` | None | Pure functions mapping all 8 security-family event types into owned structs; unit tests for every event type including optional/empty fields. |
 | **RO-4** | Windowed `network` connection summarizer | Maintainer Foundation | `pkg/runtimeobservability/summarizer/` | None | Single-goroutine `NetSummarizer` folding connections by 11-tuple key within `[1s, 10m]` window, enforcing `maxKeys = 10000` early flush and `maxCount` overflow; deterministic clock-injected unit tests. |
 | **RO-5** | Per-node fixed-window byte rate limiter | Maintainer Foundation | `pkg/runtimeobservability/ratelimit/` | None | Single-goroutine `ByteLimiter` enforcing `maxBytesPerMinute`, returning a `Saturation` marker at most once per saturated window (`0` = unlimited); clock-injected unit tests. |
-| **RO-6** | OTLP `RecordEncoder`, protobuf builder & 4 MiB chunker | Intermediate | `pkg/runtimeobservability/otlp/` | RO-3a..RO-3d | Define `RecordEncoder` interface + default OTel SemConv encoder converting `Resource` + envelope + family structs into `collogspb.ExportLogsServiceRequest` chunks under `4 MiB - 64 KiB`, handling single-record `too_large` drops and UUIDv4 `log.record.uid`; unit tests verifying protobuf encoding, uint64 string formatting, and chunk boundaries. |
+| **RO-6** | OTLP `RecordEncoder`, per-family protobuf builder & 4 MiB chunker | Intermediate | `pkg/runtimeobservability/otlp/` | RO-3a..RO-3d | Define `RecordEncoder` interface + default OTel SemConv encoder grouping `collogspb.ExportLogsServiceRequest` batches by `kubescape.event.family` under `4 MiB - 64 KiB`, handling single-record `too_large` drops and UUIDv4 `log.record.uid`; unit tests verifying protobuf encoding, per-family batching, uint64 string formatting, and chunk boundaries. |
 
 ### Milestone 2 — Pipeline, Retry Sender & `ContainerWatcher` Integration
 
@@ -646,7 +735,7 @@ entries ready for junior contributors.
 | **RO-7** | Dedicated CEL volume filter (`open` & `syscall`) | Maintainer Foundation | `pkg/runtimeobservability/` | RO-1 | Instantiate dedicated `nacel.NewCEL` engine with default `open` and `syscall` keep predicates; validate predicates at startup with probe events so invalid expressions fail open with a warning instead of dropping streams; unit tests for compile-fail, eval-error fail-open, and override expressions. |
 | **RO-8** | Byte-bounded FIFO OTLP retry sender & import-boundary tests | Maintainer Foundation | `pkg/runtimeobservability/sender/` | RO-6 | Implement `ExportSender` with `[]byte` jobs (`NoRetry`, `OnDrop func()`), `64 MiB` cap, oldest-eviction, `inFlight = 2`, `5s` attempt timeout, full-jitter backoff (`1s`–`30s`), `10s` gRPC `ConnectParams` cap, `PartialSuccess` handling, and `2s` graceful shutdown drain; unit tests using mock `LogsServiceServer` covering outages, eviction order, `NoRetry`/`OnDrop`, permanent vs transient errors, `-race`, and an import-boundary test pinning `sender`, `ratelimit`, `summarizer`, and `redact` free of `containerwatcher`/eBPF/k8s imports. |
 | **RO-9** | Sticky PodUID & bounded async attribution buffer | Advanced | `pkg/runtimeobservability/` | RO-3a..RO-3d | Implement `ContainerCallback` sticky `PodUID` LRU (`16384` cap), host/standalone immediate bypass, and `4096`-record / `16 MiB` / `30s` TTL attribution buffer with `Pod.UID` + `podContainsContainer` reuse checks; unit tests covering pod-name reuse, expired TTL drops, and byte-cap drops. |
-| **RO-10** | Exporter orchestrator, extension wiring, drop ledger & `otelsetup` metrics | Intermediate | `pkg/runtimeobservability/` | RO-1..RO-9 | Wire `EnrichedEventReceiver` + `ContainerReceiver` + `ScopeGate` + `RecordEncoder` + `ExtractorRegistry` + `SubmitLogRecord` + intake channel + exporter goroutine + `Stop()` (`wg.Wait()`) + Tier 1 drop-ledger metrics (`node_agent.runtime_obs.*`) + 1m summary log; end-to-end in-process OTLP collector test plus custom encoder/extractor registration tests. |
+| **RO-10** | Exporter orchestrator, intake byte bounds, extension wiring & drop ledger | Intermediate | `pkg/runtimeobservability/` | RO-1..RO-9 | Wire `EnrichedEventReceiver` + `ContainerReceiver` + `ScopeGate` + `RecordEncoder` + `ExtractorRegistry` + `SubmitLogRecord` + byte-bounded intake (`4096` / `16 MiB`) + exporter goroutine + `Stop()` (`wg.Wait()`) + Tier 1 drop-ledger metrics (`node_agent.runtime_obs.*`) + 1m summary log; end-to-end in-process OTLP collector conservation test (with UID dedup + `network_folded`), stalled-consumer large-record intake test, and custom encoder/extractor registration tests. |
 | **RO-11** | `ContainerWatcher`, `TracerIsEnabled` & `cmd/main.go` wiring | Intermediate | `pkg/containerwatcher/v2/`, `cmd/` | RO-1, RO-10 | Decouple tracer `IsEnabled` via `NeedsEventType` (respecting `D*` flags), add `ExitEventType` to `EventHandlerFactory.handlers`, register `runtimeobservability` on `thirdPartyEventReceivers` + `ContainerWatcher.RegisterContainerReceiver`, and call `Stop()` on shutdown. |
 
 ### Milestone 3 — Packaging, Docs & Verification
@@ -654,14 +743,14 @@ entries ready for junior contributors.
 | ID | Task | Difficulty | Target Package / Repo | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|
 | **RO-12** | Helm chart values, Secret mount & docs | Good First Issue | `kubescape/helm-charts`, `kubescape/node-agent/docs/` | RO-11 | Expose `runtimeObservability.*` in Helm `values.yaml` and ConfigMap/DaemonSet templates (disabled by default), add optional `Secret` env injection, and document collector routing + attribute reference. |
-| **RO-13** | Component test & load/drop-regression verification | Intermediate | `pkg/runtimeobservability/`, `tests/` | RO-11 | Add component/integration test running `node-agent` against an in-process OTLP collector, and verify under sustained event load that enabling `runtimeObservability` adds zero regressions to `EbpfEventsDroppedAsOf()` or detection latency. |
+| **RO-13** | Component test, Collector config validation & load/drop-regression check | Intermediate | `pkg/runtimeobservability/`, `tests/` | RO-11 | Add component/integration test running `node-agent` against an in-process OTLP collector, validate the reference Collector routing config with two families sharing one `ResourceLogs` batch, and verify under sustained event load that enabling `runtimeObservability` adds zero regressions to `EbpfEventsDroppedAsOf()` or detection latency. |
 
 ### Milestone 4 — Dynamic Scoping & Derived Metrics (Phase 2)
 
 | ID | Task | Difficulty | Target Package | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|
-| **RO-14** | Userspace label scope gate (positive-only cache) | Good First Issue | `pkg/runtimeobservability/` | RO-10 | Implement `ScopeGate` supporting namespace allow/deny lists and `kubescape.io/runtime-observability` pod/namespace label matching with positive-only caching + `RemoveContainer` eviction; unit tests for startup label lag. |
-| **RO-15** | `RuntimeObservabilityPolicy` & `ClusterRuntimeObservabilityPolicy` CRDs | Advanced | `kubescape/storage`, `pkg/watcher/`, `pkg/runtimeobservability/` | RO-14 | Define CRD schemas with `selector`, `families`, `filters`, and `expiresAt` TTL; wire `dynamicwatcher` updates into `ScopeGate` atomically; unit + integration tests for TTL expiration and cluster-vs-namespaced precedence. |
+| **RO-14** | Userspace label scope gate (positive-only cache & watch invalidation) | Good First Issue | `pkg/runtimeobservability/` | RO-10 | Implement `ScopeGate` supporting namespace allow/deny lists and `kubescape.io/runtime-observability` pod/namespace label matching with positive-only caching + immediate Pod/Namespace update invalidation + `RemoveContainer` eviction; unit tests for startup label lag and label removal on a running pod with `runtimeDetectionEnabled: false`. |
+| **RO-15** | `RuntimeObservabilityPolicy` CRDs & dynamic tracer reconciliation | Advanced | `kubescape/storage`, `pkg/watcher/`, `pkg/containerwatcher/v2/`, `pkg/runtimeobservability/` | RO-14 | Define `RuntimeObservabilityPolicy` / `ClusterRuntimeObservabilityPolicy` CRD schemas (`selector`, `families`, `filters`, `expiresAt`), wire `dynamicwatcher` updates + wall-clock expiry check + `TracerManager.EnsureTracerStarted` (and `scope.preactivateFamilies`); tests for enrollment, label/policy revocation, and expiry without watch events on a running pod with detection off. |
 | **RO-16** | Opt-in Tier 2 derived workload metrics | Good First Issue | `pkg/runtimeobservability/` | RO-10 | Add `node_agent.runtime_obs.workload_events.total{k8s.namespace.name,kubescape.event.family}` gated behind `derivedMetrics.enabled` with tests asserting no high-cardinality attributes are attached. |
 
 ---
@@ -671,14 +760,18 @@ entries ready for junior contributors.
 ### Verification plan
 
 1. **Unit & race suite (`CGO_ENABLED=1 go test -race ./pkg/runtimeobservability/...`):**
-   - Every extractor, redactor pattern, CEL filter fail-open path, network
-     summarizer window/cap flush, rate limiter saturation transition, sender
-     retry/eviction/partial-acknowledgment, and pod-UID reuse guard.
+   - Every extractor (including parent+child secret lineage isolation), redactor
+     pattern, CEL filter fail-open path, stalled-consumer large-record intake
+     byte limit, network summarizer window/cap flush, rate limiter saturation
+     transition, sender retry/eviction/partial-acknowledgment, pod-UID reuse
+     guard, and dynamic enrollment/revocation/expiry.
 2. **In-process OTLP collector integration test:**
-   - Start a local gRPC `LogsServiceServer`, feed synthetic `EnrichedEvent`s
-     across all families, trigger collector outage + recovery + shutdown, and
-     assert exact sum conservation:
-     `received + dropped(all reasons) + filtered + gated == submitted`.
+   - Start a local gRPC `LogsServiceServer` that deduplicates retried deliveries
+     by `log.record.uid` (`unique_received`), feed synthetic `EnrichedEvent`s
+     across all families (including repeated connections folded by the network
+     summarizer), trigger collector outage + recovery + shutdown, and assert
+     exact sum conservation:
+     `unique_received + network_folded + dropped(all reasons) + filtered + gated == submitted`.
 3. **Full-agent load & drop-regression check:**
    - Run the existing sustained eBPF load benchmark in `pkg/containerwatcher/v2`
      with `runtimeObservability.enabled=false` (confirming 0 overhead) and
@@ -690,7 +783,7 @@ entries ready for junior contributors.
 | Component | Default Bound | Worst-Case Impact |
 |---|---|---|
 | Disabled (`enabled: false`) | No goroutines, no extra tracers, no buffers | `0 B` heap, `0%` CPU |
-| Intake channel | `4,096` pointers | `< 1 MiB` |
+| Intake channel | `4,096` records, `16 MiB` retained byte cap (`intakeMaxBytes`) | `<= 16 MiB` |
 | Attribution buffer | `4,096` records, `16 MiB` payload cap, `30s` TTL | `<= 16 MiB` |
 | Sticky PodUID LRU | `16,384` container IDs | `~2 MiB` |
 | Network summarizer | `10,000` active 11-tuple keys | `~4 MiB` |
